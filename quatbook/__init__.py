@@ -1,0 +1,28 @@
+"""QuatBook Transformer package."""
+
+from .algebra import QHRoPE, QLinear, QRMSNorm, qconj, qexp_safe, qinner, qmul, qrot
+from .baseline import BaselineConfig, StandardTransformerLM
+from .checkpoint import load_safetensors_bundle, save_safetensors_bundle
+from .model import QuatBookBlock, QuatBookConfig, QuatBookLM, QuatSwiGLU
+from .qloba import QLOBA, QLOBAState
+
+__all__ = [
+    "qmul",
+    "qconj",
+    "qrot",
+    "qexp_safe",
+    "qinner",
+    "QLinear",
+    "QRMSNorm",
+    "QHRoPE",
+    "QLOBA",
+    "QLOBAState",
+    "QuatSwiGLU",
+    "QuatBookBlock",
+    "QuatBookConfig",
+    "QuatBookLM",
+    "BaselineConfig",
+    "StandardTransformerLM",
+    "save_safetensors_bundle",
+    "load_safetensors_bundle",
+]

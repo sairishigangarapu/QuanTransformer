@@ -1,0 +1,152 @@
+"""Unit & equivalence tests for QuatBook Transformer."""
+
+import sys
+from pathlib import Path
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from quatbook import QLinear, QuatBookConfig, QuatBookLM
+
+
+def get_device() -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def test_qlinear_param_efficiency() -> None:
+    qlin = QLinear(32, 32, bias=False)
+    rlin = torch.nn.Linear(128, 128, bias=False)
+    q_params = sum(p.numel() for p in qlin.parameters())
+    r_params = sum(p.numel() for p in rlin.parameters())
+    assert r_params == 4 * q_params, f"Expected 4x reduction, got {r_params} vs {q_params}"
+    print(f"[PASS] QLinear 4x param efficiency: {q_params:,} vs {r_params:,}")
+
+
+def test_prefill_vs_streaming_decode_equivalence() -> None:
+    torch.manual_seed(0)
+    dev = get_device()
+    # Test Grouped-Book Attention (n_heads=4, n_kv_heads=2), progressive windows,
+    # tied embeddings, and non-multiple chunk size (N=37 with chunk_size=16)!
+    cfg = QuatBookConfig(
+        vocab_size=64,
+        d_quat=16,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        window_sizes=(6, 10),
+        chunk_size=16,
+        tie_embeddings=True,
+    )
+    model = QuatBookLM(cfg).to(dev).eval()
+    tokens = torch.randint(0, cfg.vocab_size, (2, 37), device=dev)
+
+    with torch.no_grad():
+        # 1. Full parallel chunkwise WY prefill
+        full_out = model(tokens, return_state=False)
+
+        # 2. Pure token-by-token streaming decode from t = 0
+        states = model.init_states(tokens.shape[0], dev, torch.float32)
+        step_logits, step_conf = [], []
+        for t in range(tokens.shape[1]):
+            res = model.decode_step(tokens[:, t], states)
+            step_logits.append(res["logits"])
+            step_conf.append(res["confidence"])
+            states = res["states"]
+        step_logits = torch.stack(step_logits, dim=1)
+        step_conf = torch.stack(step_conf, dim=1)
+
+        logit_err = (full_out["logits"] - step_logits).abs().max().item()
+        conf_err = (full_out["confidence"] - step_conf).abs().max().item()
+        assert logit_err < 1e-4, f"Stream decode logit mismatch: {logit_err}"
+        assert conf_err < 1e-4, f"Stream decode conf mismatch: {conf_err}"
+
+        # 3. Prefill first 21 tokens (non-multiple of chunk_size=16!) -> hand off -> decode remaining 16
+        pre = model(tokens[:, :21], return_state=True)
+        st = pre["states"]
+        tail_logits, tail_conf = [], []
+        for t in range(21, 37):
+            res = model.decode_step(tokens[:, t], st)
+            tail_logits.append(res["logits"])
+            tail_conf.append(res["confidence"])
+            st = res["states"]
+        tail_logits = torch.stack(tail_logits, dim=1)
+        tail_conf = torch.stack(tail_conf, dim=1)
+
+        handoff_logit_err = (full_out["logits"][:, 21:] - tail_logits).abs().max().item()
+        handoff_conf_err = (full_out["confidence"][:, 21:] - tail_conf).abs().max().item()
+        assert handoff_logit_err < 1e-4, f"Handoff logit mismatch: {handoff_logit_err}"
+        assert handoff_conf_err < 1e-4, f"Handoff conf mismatch: {handoff_conf_err}"
+
+    print(
+        f"[PASS] Chunkwise WY (C=16, GBA 4:2, N=37) == Streaming Decode | "
+        f"full_err={logit_err:.2e}, handoff_err={handoff_logit_err:.2e}, conf_err={conf_err:.2e}"
+    )
+
+
+def test_strict_causality() -> None:
+    torch.manual_seed(1)
+    dev = get_device()
+    cfg = QuatBookConfig(vocab_size=64, d_quat=16, n_layers=2, n_heads=4, n_slots=8, window_size=6)
+    model = QuatBookLM(cfg).to(dev).eval()
+    tokens1 = torch.randint(0, cfg.vocab_size, (2, 20), device=dev)
+    tokens2 = tokens1.clone()
+    tokens2[:, 10:] = (tokens2[:, 10:] + 7) % cfg.vocab_size
+
+    with torch.no_grad():
+        out1 = model(tokens1)
+        out2 = model(tokens2)
+        err_l = (out1["logits"][:, :10] - out2["logits"][:, :10]).abs().max().item()
+        err_c = (out1["confidence"][:, :10] - out2["confidence"][:, :10]).abs().max().item()
+    assert err_l == 0.0 and err_c == 0.0, f"Causality leak: logits={err_l}, conf={err_c}"
+    print(f"[PASS] Strict causality verified (0.00e+00 future leakage)")
+
+
+def test_full_gradient_flow() -> None:
+    torch.manual_seed(2)
+    dev = get_device()
+    cfg = QuatBookConfig(vocab_size=64, d_quat=16, n_layers=2, n_heads=4, n_slots=8, window_size=6)
+    model = QuatBookLM(cfg).to(dev)
+    tokens = torch.randint(0, cfg.vocab_size, (2, 16), device=dev)
+    targets = torch.randint(0, cfg.vocab_size, (2, 16), device=dev)
+
+    out = model(tokens)
+    losses = model.compute_loss(out["logits"], targets, out["confidence"])
+    losses["loss"].backward()
+
+    bad = [
+        n for n, p in model.named_parameters()
+        if p.grad is None or not torch.isfinite(p.grad).all()
+    ]
+    assert not bad, f"Missing or non-finite gradients: {bad}"
+    print(
+        f"[PASS] Full gradient flow: all {len(list(model.parameters()))} params finite "
+        f"(loss={losses['loss'].item():.3f}, ce={losses['ce_loss'].item():.3f})"
+    )
+
+
+def test_theorem1_zero_evidence_null() -> None:
+    torch.manual_seed(3)
+    dev = get_device()
+    cfg = QuatBookConfig(
+        vocab_size=64, d_quat=16, n_layers=1, n_heads=4, n_slots=8, window_size=6, beta=200.0
+    )
+    model = QuatBookLM(cfg).to(dev).eval()
+    # Raise bid & local spreads high -> no order clears spread -> exact zero attn output & mu=1
+    attn = model.blocks[0].attn
+    with torch.no_grad():
+        attn.tau_bid_proj.bias.fill_(100.0)
+        attn.tau_loc_proj.bias.fill_(100.0)
+        xbar = torch.randn(2, 12, 16, 4, device=dev)
+        out, mu, _, _ = attn(xbar)
+    assert out.abs().max().item() == 0.0, f"Expected exact zero output, got {out.abs().max().item()}"
+    assert torch.allclose(mu, torch.ones_like(mu)), f"Expected mu=1, got min={mu.min().item()}"
+    print("[PASS] Theorem 1 (Zero-Evidence Null Output): y_t == 0.0, mu_t == 1.0")
+
+
+if __name__ == "__main__":
+    test_qlinear_param_efficiency()
+    test_prefill_vs_streaming_decode_equivalence()
+    test_strict_causality()
+    test_full_gradient_flow()
+    test_theorem1_zero_evidence_null()
+    print("\nALL QUATBOOK UNIT TESTS PASSED!")

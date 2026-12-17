@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Raw downloaded datasets & binary shard caches (reproducible via quatbook/data.py)
+data/
+
+# Legacy pickle checkpoints (use .safetensors bundles instead)
+*.pt
+*.pth

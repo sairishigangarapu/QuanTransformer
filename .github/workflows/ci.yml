@@ -40,6 +40,9 @@ jobs:
       - name: Run QuatBook unit, WY==Decode, causality & gradient tests
         run: python tests/test_quatbook.py
 
+      - name: Run QuatBook x StoikovKV end-to-end bridge & Prometheus tests
+        run: python tests/test_stoikov_bridge.py
+
       - name: Verify .safetensors bundle integrity & forward pass
         run: |
           python - <<'EOF'

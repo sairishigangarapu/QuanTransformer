@@ -46,6 +46,9 @@ jobs:
       - name: Run 3:1 Hybrid FullQAttn, rollback & agentic harness tests
         run: python tests/test_agentic.py
 
+      - name: Run zero-seam horizontal network stitching tests
+        run: python tests/test_stitching.py
+
       - name: Verify .safetensors bundle integrity & forward pass
         run: |
           python - <<'EOF'

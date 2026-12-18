@@ -6,6 +6,7 @@ from .checkpoint import load_safetensors_bundle, save_safetensors_bundle
 from .full_qattn import FullQAttn, FullQAttnState
 from .model import QuatBookBlock, QuatBookConfig, QuatBookLM, QuatSwiGLU
 from .qloba import QLOBA, QLOBAState
+from .stitching import stitch_grow_width
 
 __all__ = [
     "qmul",
@@ -28,4 +29,5 @@ __all__ = [
     "StandardTransformerLM",
     "save_safetensors_bundle",
     "load_safetensors_bundle",
+    "stitch_grow_width",
 ]

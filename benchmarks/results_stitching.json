@@ -1,0 +1,35 @@
+{
+  "total_s": 160.1,
+  "stages": [
+    {
+      "stage": "Stage1 (d=32)",
+      "d_quat": 32,
+      "params": 1314874,
+      "time_s": 65.4,
+      "tok_s": 9387.0,
+      "val_ce": 5.5996,
+      "val_ppl": 270.33,
+      "val_bpb": 2.0328
+    },
+    {
+      "stage": "Stage2 (d=48)",
+      "d_quat": 48,
+      "params": 2149160,
+      "time_s": 51.3,
+      "tok_s": 11973.0,
+      "val_ce": 5.1513,
+      "val_ppl": 172.66,
+      "val_bpb": 1.87
+    },
+    {
+      "stage": "Stage3 (d=64)",
+      "d_quat": 64,
+      "params": 3153954,
+      "time_s": 33.0,
+      "tok_s": 18596.0,
+      "val_ce": 4.905,
+      "val_ppl": 134.96,
+      "val_bpb": 1.7806
+    }
+  ]
+}

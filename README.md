@@ -2,10 +2,11 @@
 
 **QuatBook** is a linear-time, constant-state, risk-gated Transformer architecture uniting **Quaternion Algebra (H)** with **High-Frequency Trading (HFT) Limit Order Book Microstructure**. It combines `4x` Hamilton parameter sharing (`QLinear`), two-tier `Q-DeltaLOB` cancel-and-replace associative attention with fused Triton forward and backward GPU kernels, an optional `3:1` hybrid lossless quaternion attention layer (`FullQAttn`), zero-seam horizontal network stitching (`253.0x` live expansion inside 8 GB VRAM), an entropy-augmented Risk Engine trained with `fp32` BCE calibration and multi-epoch clipped GRPO RLVR, a risk-gated long-horizon agent harness with exact state rollback, and a 3-way OpenAI-compatible router (`QuatBook -> StoikovKV -> PolyStrata/Strata`).
 
-> **System Architecture, Mathematical Specification & Benchmark Documentation:**
-> - **[`SPEC.md`](./SPEC.md)** — Complete quaternion algebra, `Q-DeltaLOB` cancel-and-replace equations, spectral contraction proof, `QH-RoPE` relative-position invariance, and Risk Engine objective.
-> - **[`TESTING_AND_EVAL.md`](./TESTING_AND_EVAL.md)** — 6-tier verification matrix, intelligence/hallucination eval ladder, token-efficiency playbook, and risk-triggered tool-use protocol.
-> - **[`DEFENSE.md`](./DEFENSE.md)** — Technical peer-review FAQ addressing the 10 core ML, GPU systems, and quantitative finance critiques with reproducible evidence.
+> **System Architecture, Technical Handbook & Benchmark Documentation:**
+> - **[`docs/TECHNICAL_HANDBOOK.md`](./docs/TECHNICAL_HANDBOOK.md)** — Complete textbook-style mathematical, Triton kernel, zero-seam horizontal stitching, calibration, GRPO RLVR, and systems reference.
+> - **[`docs/benchmarks/01_BENCHMARK_NUMBERS.md`](./docs/benchmarks/01_BENCHMARK_NUMBERS.md)** — Consolidated unspoofed measured tables across all verification, scaling, MQAR, TinyShakespeare, WikiText-2, stitching, `253.0x` VRAM ceiling, and RLVR suites.
+> - **[`docs/benchmarks/02_BENCHMARK_THEORY_AND_INTERPRETATION.md`](./docs/benchmarks/02_BENCHMARK_THEORY_AND_INTERPRETATION.md)** — Detailed theory guide explaining **what each test means**, **how each result occurred**, and **how to verify and interpret stitched models**.
+> - **[`SPEC.md`](./SPEC.md)**, **[`TESTING_AND_EVAL.md`](./TESTING_AND_EVAL.md)** & **[`DEFENSE.md`](./DEFENSE.md)** — Concise spec, evaluation ladder, and 10-question peer-review FAQ.
 
 ---
 
@@ -122,6 +123,11 @@
 │   ├── data.py                     # Streaming ingestion, Byte-Level BPE, memmap shards & loss masking
 │   ├── checkpoint.py               # Zero-pickle .safetensors bundle save/load
 │   └── baseline.py                 # Matched Llama-style Standard Transformer baseline
+├── docs/                           # Textbook handbook & ordered benchmark documentation
+│   ├── TECHNICAL_HANDBOOK.md       # Full math, kernels, stitching proofs, RLVR & precision guide
+│   └── benchmarks/
+│       ├── 01_BENCHMARK_NUMBERS.md # Consolidated measured tables (Sections 1-7)
+│       └── 02_BENCHMARK_THEORY_AND_INTERPRETATION.md # Causal mechanics & interpretation guide
 ├── checkpoints/
 │   └── quatbook_bpe4k/             # Exported model.safetensors (4.6 MB fp32), config & tokenizer
 ├── benchmarks/                     # Reproducible benchmark suites & recorded JSON outputs

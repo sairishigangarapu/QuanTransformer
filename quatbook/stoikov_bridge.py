@@ -52,6 +52,7 @@ class QuatBookTelemetry:
     tokens_generated: int = 0
     risk_halts_total: int = 0
     escalations_total: int = 0
+    polystrata_escalations_total: int = 0
     last_ttft_ms: float = 0.0
     last_tpot_ms: float = 0.0
     last_tok_per_sec: float = 0.0
@@ -70,6 +71,7 @@ class QuatBookTelemetry:
         mean_mu: float,
         risk_halted: bool,
         escalated: bool,
+        escalated_target: Optional[str] = None,
     ) -> None:
         with self._lock:
             self.requests_total += 1
@@ -78,6 +80,8 @@ class QuatBookTelemetry:
                 self.risk_halts_total += 1
             if escalated:
                 self.escalations_total += 1
+                if escalated_target == "polystrata":
+                    self.polystrata_escalations_total += 1
             self.last_ttft_ms = ttft_ms
             self.last_tpot_ms = tpot_ms
             self.last_tok_per_sec = (1000.0 / tpot_ms) if tpot_ms > 0 else 0.0
@@ -97,6 +101,7 @@ class QuatBookTelemetry:
                 "tokens_generated": self.tokens_generated,
                 "risk_halts_total": self.risk_halts_total,
                 "escalations_total": self.escalations_total,
+                "polystrata_escalations_total": self.polystrata_escalations_total,
                 "last_ttft_ms": round(self.last_ttft_ms, 3),
                 "last_tpot_ms": round(self.last_tpot_ms, 3),
                 "last_tok_per_sec": round(self.last_tok_per_sec, 1),
@@ -118,9 +123,12 @@ class QuatBookTelemetry:
             "# HELP quatbook_risk_halts_total Total requests where Risk Engine flagged thin book.",
             "# TYPE quatbook_risk_halts_total counter",
             f"quatbook_risk_halts_total {snap['risk_halts_total']}",
-            "# HELP quatbook_stoikov_escalations_total Total requests escalated to StoikovKV.",
+            "# HELP quatbook_stoikov_escalations_total Total requests escalated to StoikovKV or PolyStrata.",
             "# TYPE quatbook_stoikov_escalations_total counter",
             f"quatbook_stoikov_escalations_total {snap['escalations_total']}",
+            "# HELP quatbook_polystrata_escalations_total Total requests escalated to PolyStrata/Strata.",
+            "# TYPE quatbook_polystrata_escalations_total counter",
+            f"quatbook_polystrata_escalations_total {snap['polystrata_escalations_total']}",
             "# HELP quatbook_kv_state_bytes Constant O(1) Q-DeltaLOB decode state size in bytes.",
             "# TYPE quatbook_kv_state_bytes gauge",
             f"quatbook_kv_state_bytes {self.last_kv_state_bytes}",
@@ -186,7 +194,7 @@ class StoikovKVClient:
 
 
 class HybridRiskRouter:
-    """End-to-end inference engine: QuatBook O(1) local fast-path + StoikovKV escalation."""
+    """3-way inference router: QuatBook O(1) local -> StoikovKV -> PolyStrata/Strata."""
 
     def __init__(
         self,
@@ -195,12 +203,14 @@ class HybridRiskRouter:
         tokenizer: QuatBookTokenizer,
         device: torch.device,
         stoikov_url: Optional[str] = None,
+        polystrata_url: Optional[str] = None,
     ) -> None:
         self.model = model.eval()
         self.cfg = cfg
         self.tokenizer = tokenizer
         self.device = device
         self.stoikov = StoikovKVClient(stoikov_url) if stoikov_url else None
+        self.polystrata = StoikovKVClient(polystrata_url) if polystrata_url else None
         self.telemetry = QuatBookTelemetry()
 
     @classmethod
@@ -209,11 +219,19 @@ class HybridRiskRouter:
         bundle_dir: str | Path,
         device: Optional[str] = None,
         stoikov_url: Optional[str] = None,
+        polystrata_url: Optional[str] = None,
     ) -> "HybridRiskRouter":
         dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         model, cfg = load_safetensors_bundle(bundle_dir, device=dev)
         tok = QuatBookTokenizer.load(Path(bundle_dir) / "tokenizer.json")
-        return cls(model, cfg, tok, dev, stoikov_url=stoikov_url)
+        return cls(
+            model,
+            cfg,
+            tok,
+            dev,
+            stoikov_url=stoikov_url,
+            polystrata_url=polystrata_url,
+        )
 
     @torch.no_grad()
     def generate(
@@ -246,51 +264,58 @@ class HybridRiskRouter:
         prompt_conf = pre["confidence"][0, -1].item()
         prompt_mu = pre["mu"][0, :, -1].mean().item()
 
-        # 2. Risk-Gated Decision: escalate to StoikovKV if book is thin & backend is reachable
-        if allow_escalation and prompt_conf < c_min and self.stoikov is not None:
-            try:
-                stoikov_resp = self.stoikov.chat(
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    policy_mode=policy_mode,
-                    speculative=speculative,
-                )
-                reply_text = (
-                    stoikov_resp.get("choices", [{}])[0]
-                    .get("message", {})
-                    .get("content", "")
-                )
-                self.telemetry.record(
-                    tokens=0,
-                    ttft_ms=ttft_ms,
-                    tpot_ms=0.0,
-                    kv_bytes=kv_bytes,
-                    mean_c=prompt_conf,
-                    mean_mu=prompt_mu,
-                    risk_halted=True,
-                    escalated=True,
-                )
-                return {
-                    "content": reply_text,
-                    "routed_to": "stoikov-kv",
-                    "risk_halted": True,
-                    "escalated": True,
-                    "telemetry": {
-                        "ttft_ms": round(ttft_ms, 3),
-                        "tpot_ms": 0.0,
-                        "kv_state_kb": round(kv_bytes / 1024.0, 2),
-                        "mean_confidence_c": round(prompt_conf, 4),
-                        "mean_unfilled_mu": round(prompt_mu, 4),
-                        "policy_mode": policy_mode,
-                        "c_min": c_min,
-                        "stoikov_upstream": stoikov_resp.get("telemetry", {}),
-                    },
-                }
-            except (urllib.error.URLError, TimeoutError, OSError):
-                # Upstream StoikovKV offline -> fall through cleanly to local O(1) decode
-                pass
+        # 2. Risk-Gated Escalation: StoikovKV first, then PolyStrata/Strata MoE fallback
+        if allow_escalation and prompt_conf < c_min:
+            upstreams = [
+                ("stoikov-kv", self.stoikov),
+                ("polystrata", self.polystrata),
+            ]
+            for route_name, client in upstreams:
+                if client is None:
+                    continue
+                try:
+                    up_resp = client.chat(
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        policy_mode=policy_mode,
+                        speculative=speculative,
+                    )
+                    reply_text = (
+                        up_resp.get("choices", [{}])[0]
+                        .get("message", {})
+                        .get("content", "")
+                    )
+                    self.telemetry.record(
+                        tokens=0,
+                        ttft_ms=ttft_ms,
+                        tpot_ms=0.0,
+                        kv_bytes=kv_bytes,
+                        mean_c=prompt_conf,
+                        mean_mu=prompt_mu,
+                        risk_halted=True,
+                        escalated=True,
+                        escalated_target=route_name,
+                    )
+                    return {
+                        "content": reply_text,
+                        "routed_to": route_name,
+                        "risk_halted": True,
+                        "escalated": True,
+                        "telemetry": {
+                            "ttft_ms": round(ttft_ms, 3),
+                            "tpot_ms": 0.0,
+                            "kv_state_kb": round(kv_bytes / 1024.0, 2),
+                            "mean_confidence_c": round(prompt_conf, 4),
+                            "mean_unfilled_mu": round(prompt_mu, 4),
+                            "policy_mode": policy_mode,
+                            "c_min": c_min,
+                            "upstream_telemetry": up_resp.get("telemetry", {}),
+                        },
+                    }
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    continue  # Try next upstream tier (or fall through to local O(1))
 
         # 3. Local O(1) Streaming Decode
         logits_t = pre["logits"][:, -1]
@@ -386,6 +411,7 @@ def build_http_server(
                         "n_heads": router.cfg.n_heads,
                         "n_kv_heads": router.cfg.n_kv_heads or router.cfg.n_heads,
                         "stoikov_upstream": router.stoikov.base_url if router.stoikov else None,
+                        "polystrata_upstream": router.polystrata.base_url if router.polystrata else None,
                     },
                 )
             elif self.path == "/telemetry":

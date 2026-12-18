@@ -129,11 +129,29 @@ def test_end_to_end_quatbook_stoikov_pipeline() -> None:
         assert esc_res["risk_halted"] is True
         assert esc_res["escalated"] is True
         assert "StoikovKV-Escalated:conservative" in esc_res["choices"][0]["message"]["content"]
-        assert esc_res["telemetry"]["stoikov_upstream"]["kv_compression_ratio"] == 4.2
+        assert esc_res["telemetry"]["upstream_telemetry"]["kv_compression_ratio"] == 4.2
         print(
             f"[PASS] Risk-Gated Escalation -> StoikovKV | c_t={esc_res['telemetry']['mean_confidence_c']}, "
-            f"upstream_kv_ratio={esc_res['telemetry']['stoikov_upstream']['kv_compression_ratio']}x"
+            f"upstream_kv_ratio={esc_res['telemetry']['upstream_telemetry']['kv_compression_ratio']}x"
         )
+
+        # 3b. 3-way Failover: StoikovKV offline -> auto-route to PolyStrata/Strata MoE tier
+        router_ps = HybridRiskRouter.from_bundle(
+            bundle,
+            device="cpu",
+            stoikov_url="http://127.0.0.1:1",  # unreachable port
+            polystrata_url=f"http://127.0.0.1:{stoikov_port}",
+        )
+        ps_res = router_ps.generate(
+            prompt="Analyze this 100k repo using a giant MoE model.",
+            policy_mode="conservative",
+            allow_escalation=True,
+        )
+        assert ps_res["routed_to"] == "polystrata"
+        assert ps_res["escalated"] is True
+        assert router_ps.telemetry.snapshot()["polystrata_escalations_total"] == 1
+        assert "quatbook_polystrata_escalations_total 1" in router_ps.telemetry.prometheus_text()
+        print("[PASS] 3-way Failover -> PolyStrata/Strata MoE tier verified")
 
         # 4. Telemetry JSON + Prometheus /metrics scrape
         tel = json.loads(_get(f"{base}/telemetry"))

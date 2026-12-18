@@ -238,17 +238,7 @@ def main() -> None:
                     vocab_size=vocab_size, d_quat=64, n_layers=6, n_heads=4, n_kv_heads=2,
                     window_sizes=(16, 16, 32, 32, 32, 32), chunk_size=32,
                     full_attn_every=0, tie_embeddings=True, alpha_ce=0.7, risk_odds=2.5,
-                )
-            ),
-        ),
-        (
-            "QuatBook-Hybrid",
-            True,
-            lambda: QuatBookLM(
-                QuatBookConfig(
-                    vocab_size=vocab_size, d_quat=64, n_layers=6, n_heads=4, n_kv_heads=2,
-                    window_sizes=(16, 16, 32, 32, 32, 32), chunk_size=32,
-                    full_attn_every=3, tie_embeddings=True, alpha_ce=0.7, risk_odds=2.5,
+                    lambda_cal=0.5,
                 )
             ),
         ),
@@ -256,7 +246,11 @@ def main() -> None:
             "Standard-TF",
             False,
             lambda: (
-                lambda m: (setattr(m.lm_head, "weight", m.embed.weight), m)[1]
+                lambda m: (
+                    setattr(m.lm_head, "weight", m.embed.weight),
+                    nn.init.normal_(m.embed.weight, std=0.02),
+                    m,
+                )[2]
             )(
                 StandardTransformerLM(
                     BaselineConfig(vocab_size=vocab_size, d_model=192, n_layers=6, n_heads=6)

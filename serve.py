@@ -22,17 +22,25 @@ def main() -> None:
         default="http://127.0.0.1:8000",
         help="Upstream StoikovKV URL for risk-gated escalation (pass '' to disable).",
     )
+    p.add_argument(
+        "--polystrata-url",
+        type=str,
+        default="",
+        help="Optional PolyStrata/Strata MoE fallback URL (used if StoikovKV is offline).",
+    )
     args = p.parse_args()
 
     router = HybridRiskRouter.from_bundle(
         args.bundle,
         device=args.device,
         stoikov_url=args.stoikov_url or None,
+        polystrata_url=args.polystrata_url or None,
     )
     server = build_http_server(router, host=args.host, port=args.port)
-    print(f"QuatBook x StoikovKV server listening on http://{args.host}:{args.port}")
+    print(f"QuatBook x StoikovKV x PolyStrata server listening on http://{args.host}:{args.port}")
     print(f"  Endpoints: /health | /v1/chat/completions | /telemetry | /metrics")
-    print(f"  Upstream StoikovKV escalation: {args.stoikov_url or 'disabled'}")
+    print(f"  Upstream StoikovKV: {args.stoikov_url or 'disabled'}")
+    print(f"  Upstream PolyStrata: {args.polystrata_url or 'disabled'}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

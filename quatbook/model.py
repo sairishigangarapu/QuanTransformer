@@ -36,6 +36,7 @@ class QuatBookConfig:
     tie_embeddings: bool = True                   # Weight-tied embed / lm_head with logit_scale
     risk_odds: float = 4.0                        # Deep Gambler odds o
     alpha_ce: float = 0.5                         # Anti-collapse CE floor weight
+    lambda_cal: float = 0.5                       # BCE calibration loss against 1[argmax == y]
     lambda_div: float = 0.0                       # Legacy diversity weight (0 for DeltaLOB)
 
     def layer_window(self, layer_idx: int) -> int:
@@ -308,16 +309,25 @@ class QuatBookLM(nn.Module):
         risk_arg = v_c * p_true + (1.0 - v_c) / self.cfg.risk_odds
         risk_loss = -torch.log(risk_arg.clamp(min=1e-7)).mean()
 
+        # Calibration loss (fp32, autocast-safe): teaches c_t to be a calibrated P(argmax == target)
+        # (fixes high ECE / binary step behavior of pure Deep Gambler on open-ended text)
+        with torch.no_grad():
+            is_correct = (v_logits.argmax(dim=-1) == v_targets).float()
+        with torch.autocast(device_type=v_c.device.type, enabled=False):
+            cal_loss = F.binary_cross_entropy(v_c.float().clamp(1e-5, 1.0 - 1e-5), is_correct)
+
         div_loss = sum(blk.attn.anchor_diversity_loss() for blk in self.blocks)
 
         total = (
             self.cfg.alpha_ce * ce_loss
             + (1.0 - self.cfg.alpha_ce) * risk_loss
+            + self.cfg.lambda_cal * cal_loss
             + self.cfg.lambda_div * div_loss
         )
         return {
             "loss": total,
             "ce_loss": ce_loss.detach(),
             "risk_loss": risk_loss.detach(),
+            "cal_loss": cal_loss.detach(),
             "div_loss": div_loss.detach(),
         }

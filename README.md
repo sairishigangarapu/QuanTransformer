@@ -221,6 +221,26 @@ Short step budget (`2-25` steps/stage, ~35k total tokens) executed specifically 
 
 ---
 
+## Known Limitations & Training-Scale Caveats
+
+This repository validates the **mathematics, Triton GPU kernels, calibration loss, clipped GRPO RLVR, zero-seam horizontal stitching, and serving/agent architecture** on a single **8 GB RTX 4060 Laptop GPU**. It does **not** yet claim frontier open-world knowledge or coding capability — every shipped checkpoint is compute- and data-limited:
+
+1. **Shipped `checkpoints/quatbook_bpe4k` (`1.19M` params, `4.6 MB` `fp32`):**
+   - Trained for only `100` steps (`~200k` tokens) on TinyShakespeare (`1.1 MB`).
+   - On out-of-distribution prompts (monitor physics, graph BFS, Ship of Theseus), it emits Shakespeare-style subwords — while its Risk Engine correctly pins `mean_c_t` at `0.0106 - 0.0109` (flagging thin book and triggering escalation in `serve.py`).
+2. **`388.2M` (`253.0x`) Stitch Ladder (`1,008.5 PPL`):**
+   - Ran only `2 - 25` steps per stage (`~35k` total tokens, `~0.01` epochs of WikiText-2) solely to verify the `8 GB` VRAM ceiling (`7.26 / 7.62 GB`) and zero-seam stability (`+0.16 PPL` delta on a `+99.4M`-param stitch).
+   - A random BPE-8k model starts at `PPL = 8,192`; reaching competitive `PPL` at `388M` scale requires **`~7.8B` tokens (Chinchilla-optimal, 20 tok/param)** to **`39B - 116B` tokens (Llama-3/Qwen2.5-style overtraining)**.
+3. **`9.53M` 2-Stage Instruct Run (`scripts/train_instruct_scaled.py`):**
+   - Produces coherent answers on its trained domains (monitor physics, BFS Python, Ship of Theseus) at `~22 tok/s` and flat `656.1 KB` KV state.
+   - Because Stage 2 SFT contained only `12` in-domain examples and **zero `<|abstain|>` / negative examples**, the Risk Head overfit (`mean_c_t = 0.9890`) on unseen prompts (e.g., Bitcoin 2039), even though internal `mean_mu_t` still spiked highest (`0.1116` vs `0.0811 - 0.0964`). Production calibration requires **50k - 1M diverse SFT traces including explicit refusal/abstention examples + Stage 3 RLVR**.
+4. **Short-Sequence Throughput Gap vs. FlashAttention/SDPA:**
+   - At `N = 256`, `Standard-TF` SDPA (`140k tok/s`) is `~7.5x` faster than QuatBook's first-gen Triton kernels (`18.7k tok/s`) because intra-chunk matmuls are not yet tiled with Tensor-Core `tl.dot`.
+5. **Compute Required for Full `388.2M` Training:**
+   - On an 8 GB RTX 4060 (`B=1`, `122 tok/s`), `7.8B` tokens is impractical (months); on a `1x H100` (`80 GB`) it takes ~1-2 days, and on an `8x H100` node ~4-6 hours once `tl.dot` tiling is added.
+
+---
+
 ## Safetensors Bundle
 
 | File | Size | Contents |

@@ -209,3 +209,16 @@ where $\rho_i = \pi_\theta(y_i \mid x) / \pi_{\text{old}}(y_i \mid x)$.
 - **Precision:** Master weights and `.safetensors` files are **`fp32`** (`float32`, zero quantization). Forward/backward matmuls run in **`bf16` AMP**. Order Book state `(S_t, Z_t)`, Triton kernels, and BCE calibration remain in **`fp32`**.
 - **Serialization:** Zero-pickle `.safetensors` bundles (`model.safetensors` + `config.json` + `tokenizer.json`) handle weight-tied `embed`/`lm_head` without duplicating disk bytes (`0.0` bit-exact reload diff).
 - **Consolidated Numbers:** See [`docs/benchmarks/01_BENCHMARK_NUMBERS.md`](./benchmarks/01_BENCHMARK_NUMBERS.md) and [`docs/benchmarks/02_BENCHMARK_THEORY_AND_INTERPRETATION.md`](./benchmarks/02_BENCHMARK_THEORY_AND_INTERPRETATION.md).
+
+---
+
+## 11. Known Limitations, Training-Scale Caveats & Production Scaling Blueprint
+
+All empirical runs in this repository were executed on a single **8 GB RTX 4060 Laptop GPU** to validate architecture, mathematical invariants, Triton kernels, stitching stability, and post-training mechanics. Users evaluating the shipped checkpoints should account for the following data and compute limits:
+
+| Artifact / Run | Observed Behavior | Root Cause (Data / Compute) | Production Fix |
+| :--- | :--- | :--- | :--- |
+| `checkpoints/quatbook_bpe4k` (`1.19M`) | Emits Shakespearean subwords on physics/code/philosophy (`mean_c_t = 0.0106 - 0.0109`) | Trained `100` steps (`~200k` toks) on `1.1 MB` TinyShakespeare | Multi-domain web/code/math corpus (FineWeb-Edu + code) |
+| `bench_param_max_100x.py` (`388.2M`) | `Val PPL = 1,008.5` (down from `8,192` random) | `2 - 25` steps/stage (`~35k` toks total) — VRAM/seam stress test only | `7.8B` toks (Chinchilla) to `39B - 116B` toks (overtrained) on `1x - 8x H100` |
+| `train_instruct_scaled.py` (`9.53M`) | Coherent in-domain answers; overfit `c_t = 0.9890` on OOD Bitcoin-2039 (`mu_t` still highest at `0.1116`) | Only `12` SFT examples, zero `<|abstain|>` / negative refusal examples | `50k - 1M` diverse SFT traces + explicit refusal/tool data + Stage 3 RLVR |
+| Short-`N` throughput (`N = 256`) | `18.7k tok/s` vs `140k tok/s` SDPA | First-gen Triton kernels lack `tl.dot` Tensor-Core chunk tiling | Tensor-Core `tl.dot` Chunkwise WY Triton kernel |

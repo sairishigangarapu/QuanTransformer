@@ -1,10 +1,11 @@
 # QuatBook (`QuanTransformer`)
 
-**Quaternion Algebra (H) and High-Frequency Trading (HFT) Limit Order Book Microstructure unified into a linear-time, constant-state, risk-gated Transformer architecture.**
+**QuatBook** is a linear-time, constant-state, risk-gated Transformer architecture uniting **Quaternion Algebra (H)** with **High-Frequency Trading (HFT) Limit Order Book Microstructure**. It combines `4x` Hamilton parameter sharing (`QLinear`), two-tier `Q-DeltaLOB` cancel-and-replace associative attention with fused Triton forward and backward GPU kernels, an optional `3:1` hybrid lossless quaternion attention layer (`FullQAttn`), zero-seam horizontal network stitching (`253.0x` live expansion inside 8 GB VRAM), an entropy-augmented Risk Engine trained with `fp32` BCE calibration and multi-epoch clipped GRPO RLVR, a risk-gated long-horizon agent harness with exact state rollback, and a 3-way OpenAI-compatible router (`QuatBook -> StoikovKV -> PolyStrata/Strata`).
 
-QuatBook replaces quadratic `O(N^2)` softmax attention and linearly growing `O(N)` KV caches with **Q-DeltaLOB** — a two-tier quaternion matching engine backed by **fused Triton forward and backward GPU kernels**, **4x Hamilton weight sharing**, **zero-seam horizontal network stitching**, an optional **3:1 hybrid lossless attention schedule**, and an end-to-end **Risk Engine** trained with cross-entropy, Deep Gambler abstention, `fp32` BCE calibration, and multi-epoch clipped GRPO RLVR.
-
-All numbers below were measured on a single **NVIDIA GeForce RTX 4060 Laptop GPU (8 GB VRAM)** using `bf16` AMP compute with `fp32` master weights and `fp32` recurrent state. No quantization (INT8/INT4) is applied.
+> **System Architecture, Mathematical Specification & Benchmark Documentation:**
+> - **[`SPEC.md`](./SPEC.md)** — Complete quaternion algebra, `Q-DeltaLOB` cancel-and-replace equations, spectral contraction proof, `QH-RoPE` relative-position invariance, and Risk Engine objective.
+> - **[`TESTING_AND_EVAL.md`](./TESTING_AND_EVAL.md)** — 6-tier verification matrix, intelligence/hallucination eval ladder, token-efficiency playbook, and risk-triggered tool-use protocol.
+> - **[`DEFENSE.md`](./DEFENSE.md)** — Technical peer-review FAQ addressing the 10 core ML, GPU systems, and quantitative finance critiques with reproducible evidence.
 
 ---
 
@@ -97,11 +98,90 @@ All numbers below were measured on a single **NVIDIA GeForce RTX 4060 Laptop GPU
 
 ---
 
-## Verified Benchmark Results
+## Repository Layout
 
-### 1. WikiText-2 BPE-8k Iso-Parameter & Stitching Study (`N=256`, `bf16` AMP)
+```text
+.
+├── pyproject.toml                  # Package metadata & dependencies (quatbook v0.2.0)
+├── SPEC.md                         # Mathematical specification, proofs & tensor shapes
+├── TESTING_AND_EVAL.md             # Verification matrix, eval ladder & tool-use protocol
+├── DEFENSE.md                      # Technical peer-review FAQ (10 core critiques)
+├── train.py                        # Production bf16 AMP trainer with .safetensors export
+├── serve.py                        # 3-way OpenAI-compatible router (QuatBook/StoikovKV/PolyStrata)
+├── quatbook/                       # Core Python package
+│   ├── __init__.py
+│   ├── algebra.py                  # Hamilton product, qexp_safe, QLinear, QRMSNorm, QHRoPE
+│   ├── qloba.py                    # Q-DeltaLOB (Chunkwise WY, GBA, O(1) state & clone())
+│   ├── full_qattn.py               # Full-context spread-gated quaternion attention (3:1 hybrid)
+│   ├── triton_qloba.py             # Fused Triton Tier-1 Q-DeltaLOB kernel (fwd + bwd)
+│   ├── triton_local.py             # Fused Triton Tier-2 Local Window kernel (fwd + zero-atomic bwd)
+│   ├── model.py                    # QuatSwiGLU, QuatBookLM, presets & hybrid CE+Risk+BCE loss
+│   ├── stitching.py                # Zero-seam horizontal network stitching (stitch_grow_width)
+│   ├── agent.py                    # Risk-gated agent harness, SkillRegistry, ToolRegistry & rollback
+│   ├── stoikov_bridge.py           # 3-way HybridRiskRouter + Prometheus /metrics exporter
+│   ├── data.py                     # Streaming ingestion, Byte-Level BPE, memmap shards & loss masking
+│   ├── checkpoint.py               # Zero-pickle .safetensors bundle save/load
+│   └── baseline.py                 # Matched Llama-style Standard Transformer baseline
+├── checkpoints/
+│   └── quatbook_bpe4k/             # Exported model.safetensors (4.6 MB fp32), config & tokenizer
+├── benchmarks/                     # Reproducible benchmark suites & recorded JSON outputs
+│   ├── bench_scaling.py            # O(N) vs O(N^2) prefill latency & constant decode KV check
+│   ├── bench_hallucination.py      # MQAR associative recall & unanswerable hallucination traps
+│   ├── bench_lm.py                 # TinyShakespeare iso-parameter LM & Risk Engine benchmark
+│   ├── bench_wikitext_iso.py       # WikiText-2 BPE-8k fair iso-parameter study
+│   ├── bench_stitching.py          # Continuous horizontal stitching vs from-scratch WikiText-2
+│   ├── bench_param_max_100x.py     # Live 253.0x stitch ceiling ladder (1.53M -> 388.2M on 8 GB)
+│   ├── bench_rlvr.py               # Multi-epoch clipped GRPO RLVR with risk-calibrated rewards
+│   └── results_*.json              # Recorded empirical JSON snapshots
+├── tests/                          # Automated unit & integration test suite (CI-wired)
+│   ├── test_quatbook.py            # Algebra, WY==Decode, causality, gradients & Theorem 1
+│   ├── test_agentic.py             # 3:1 hybrid FullQAttn, loss masking, skills & exact rollback
+│   ├── test_stitching.py           # Zero-seam horizontal stitch (32 -> 64 -> 96) & grad flow
+│   └── test_stoikov_bridge.py      # 3-way router, failover & Prometheus /metrics scrape
+└── .github/workflows/ci.yml        # GitHub Actions CI/CD (Python 3.11/3.12 test + wheel/artifacts)
+```
 
-Fair baseline initialization (`std=0.02` on tied embeddings for `Standard-TF`, modern Llama-style Pre-Norm `RMSNorm` + 2D `RoPE` + `SDPA` Flash/Attention + `SwiGLU`).
+---
+
+## Core Mechanisms
+
+1. **Quaternion Algebraic Substrate (`quatbook.algebra`):**
+   - Represents hidden states as `x in H^D` (`(D, 4)` real storage), separating scalar confidence `r` from 3D semantic orientation `(i, j, k)`. `QLinear` shares weights via the Hamilton product (`4x` fewer projection parameters than dense real layers), `QRMSNorm` preserves `S^3`-rotational invariance with exact unit component variance (divisor `4D`), and `qexp_safe` provides a singularity-free `C^inf` exponential map for isometric sandwich rotations `R_u(v) = u (x) v (x) u*`.
+
+2. **Two-Tier `Q-DeltaLOB` & Optional `3:1` Hybrid (`quatbook.qloba`, `quatbook.full_qattn`):**
+   - **Tier 1 (Global Order Book):** Fixed-size quaternion matrix `S_t in H^{d_h x d_h}` updated via HFT cancel-and-replace (`S_t = gamma_t S_{t-1} + beta_t (v_t - gamma_t S_{t-1} (x) a_hat_t) (x) a_hat_t*`), giving strict `O(N)` time, `O(1)` constant decode memory, and spectral contraction `<= gamma_t < 1`.
+   - **Tier 2 (Local Top-of-Book Window):** Exact causal quaternion matching over the last `W` tokens with `QH-RoPE` relative-offset scoring and un-rotated isometric torque rotation (zero absolute-position leakage).
+   - **Spread-Gated Clearinghouse:** Both tiers compete against cash reserve `eps_0`. When no key clears the Avellaneda-Stoikov dynamic spread `tau_t`, output is exact zero (`y_t = 0.0`, `mu_t = 1.0`).
+   - **Hybrid Mode:** Setting `full_attn_every=4` interleaves lossless `FullQAttn` layers for verbatim long-horizon code/diff recall.
+
+3. **Fused Triton GPU Kernels (`quatbook.triton_qloba`, `quatbook.triton_local`):**
+   - Keeps the entire `S_t` state register-resident in `fp32` across all `N` steps in Tier 1 and eliminates 6D `unfold` tensors from HBM in Tier 2 (zero-atomic backward, runtime `beta` avoiding JIT recompilation). Achieves **`156x` faster `N=2048` prefill** than eager PyTorch (`17.41 ms` vs `2,720 ms`) and **`21,227 tok/s`** `bf16` BPE-4k training on an RTX 4060 Laptop GPU.
+
+4. **Risk Engine, Calibration & Clipped GRPO RLVR (`quatbook.model`, `benchmarks/bench_rlvr.py`):**
+   - Combines layer-wise unfilled ratios (`mu_tot`, `mu_glob`), `log(1 + Z)`, mean scalar `r_bar`, detached output entropy `H(p)`, `max_p`, and a semantic bottleneck into execution confidence `c_t in [0.01, 0.99]`. Trained jointly with anti-collapse cross-entropy, Deep Gambler abstention, `fp32` BCE calibration (`lambda_cal=0.5`), and multi-epoch clipped GRPO RLVR (`eps=0.2`).
+
+5. **Zero-Seam Horizontal Network Stitching (`quatbook.stitching`):**
+   - Expands width across whole quaternion channels and attention heads (preserving `d_h` for Triton register layout) using `sqrt(old_D / new_D)` RMSNorm gain compensation, `new_D / old_D` volatility scaling, and zero-initialized new output projections (`w_out`, `w_down`), enabling continuous model growth without erratic loss spikes.
+
+6. **Risk-Gated Agent Harness & 3-Way Serving Router (`quatbook.agent`, `quatbook.stoikov_bridge`):**
+   - Progressive `SkillRegistry`, sandboxed `ToolRegistry`, dual `<|tool_call|>` / low-`c_t` triggers, bit-exact `clone_states()` / `rollback()` checkpointing, `<|tool_result|>` SFT loss masking, and OpenAI-compatible 3-way routing (`QuatBook -> StoikovKV -> PolyStrata/Strata`) with Prometheus `/metrics`.
+
+---
+
+## Engineering Status & Validation Summary
+
+All benchmarks below were measured on a single **NVIDIA GeForce RTX 4060 Laptop GPU (8 GB VRAM)** using `bf16` AMP compute with `fp32` master weights and `fp32` recurrent state (no INT8/INT4 quantization).
+
+- **Automated Verification & CI/CD:** All 4 test suites pass in GitHub Actions (Python `3.11` & `3.12`) plus `sdist`/`wheel` packaging:
+  - `test_quatbook.py`: `QLinear` `4x` param reduction (`4,096` vs `16,384`), Chunkwise WY == Streaming Decode (`6.56e-07` full, `4.40e-07` handoff), strict causality (`0.00e+00`), all `49/49` grads finite, Theorem 1 exact (`y_t == 0.0`, `mu_t == 1.0`).
+  - `test_agentic.py`: `3:1` hybrid `FullQAttn` (`6.85e-07` full, `0.00e+00` causality, `80/80` grads finite), `20`-token `<|tool_result|>` loss masking, progressive skill loading, sandboxed `read_file`, and bit-exact rollback (`diff = 0.0`).
+  - `test_stitching.py`: Zero-seam horizontal growth `32 -> 64 -> 96` (`8.2x` params, `diff1 = 2.90e-05`, `diff2 = 5.83e-05`, `69/69` grads finite).
+  - `test_stoikov_bridge.py`: `/health`, local `O(1)` decode (`129.03 KB`), StoikovKV escalation, PolyStrata failover, and Prometheus `/metrics` scrape.
+- **Triton Kernel Exactness:** Tier-1 fwd `4.17e-07` / bwd `7.15e-07 - 7.63e-06`; Tier-2 fwd `4.77e-06` / bwd `2.86e-06 - 1.14e-05`; `.safetensors` reload diff `0.0`.
+- **MQAR Associative Recall & Hallucination Traps (`W=6`):** **`98.18%` recall** (`86.7k` backbone, `3.67x` smaller than `Standard-TF` `318.6k`), **`1.0000` unanswerable AUROC**, **`0.00%` slip-through** at `c_t > 0.5` (`100.0%` answerable coverage vs `50.0%` ungated).
+- **TinyShakespeare Character LM:** **`5.08` val PPL** (`413k` params) vs `5.69` (`512k` `Standard-TF`), **`51.79% -> 80.52%`** selective top-1 accuracy at `c_t > 0.5`.
+
+### WikiText-2 BPE-8k Iso-Parameter & Stitching Benchmark (`N=256`, `bf16` AMP)
 
 | Model | Total Params | Backbone | `tok/s` | Val CE | Val PPL | BPB | Top-1 | AUROC | ECE | Sel@0.5 | KV State |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -109,13 +189,9 @@ Fair baseline initialization (`std=0.02` on tied embeddings for `Standard-TF`, m
 | `QuatBook-Pure` (`d=64`, BCE cal) | `3,153,954` | `1,056,802` | `18,666` | 4.964 | 143.1 | 1.802 | **26.8%** | 0.8309 | 0.0539 | **95.0%** | **294.0 KB** |
 | `Standard-TF` (`d=192`, fair init) | `4,118,976` | `2,546,112` | **140,427** | 5.105 | 164.8 | 1.853 | 24.2% | **0.8536** | **0.0173** | 93.6% | `2,304.0 KB` |
 
-- `QuatBook-Pure` beats `Standard-TF` by **-0.141 nats (13.2% lower PPL)** with **23.4% fewer total params**, a **2.4x smaller backbone**, and **7.8x smaller decode KV state** at `N=256`.
-- `QuatBook-Stitched` beats from-scratch `QuatBook-Pure` by **-8.1 PPL** and `Standard-TF` by **-29.8 PPL** (stitch seam deltas: `+1.05 PPL` at `1.31M -> 2.15M`, `+4.29 PPL` at `2.15M -> 3.15M`).
-- Adding `fp32` BCE calibration (`lambda_cal=0.5`) improved `QuatBook-Pure` AUROC from `0.6582 -> 0.8309` and lowered ECE from `0.1760 -> 0.0539`.
+### Live 253.0x Horizontal Network Stitching Ceiling (8 GB RTX 4060, `L=11`, `dh=16`)
 
-### 2. Live 253.0x Horizontal Network Stitching Ceiling (8 GB RTX 4060)
-
-Single continuous model grown horizontally along whole quaternion channels and heads (`L=11`, `dh=16`, `bf16` AMP, full `fp32` AdamW, zero OOM, zero NaN). Note: this run used a short step budget (`2-25` steps/stage, ~35k total tokens) specifically to verify VRAM scaling and zero-seam stitch stability rather than convergence PPL.
+Short step budget (`2-25` steps/stage, ~35k total tokens) executed specifically to verify `8 GB` VRAM scaling and zero-seam stitch stability rather than final convergence PPL.
 
 | Stage | `d_quat` (`d_real`) | Total Params | Multiplier | Seam Delta PPL | `tok/s` | Peak VRAM | Val PPL |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -127,9 +203,7 @@ Single continuous model grown horizontally along whole quaternion channels and h
 | `S6` | `768` (`3072`) | `288,814,570` | `188.2x` | `-0.05` | `189` | `5.48 GB` | `1,025.4` |
 | `S7` | `896` (`3584`) | `388,201,294` | `253.0x` | `+0.16` | `122` | `7.26 GB` | `1,008.5` |
 
-### 3. Multi-Epoch Clipped GRPO RLVR (`benchmarks/bench_rlvr.py`)
-
-In-context key-value arithmetic with 50% missing-key traps. Phase 1 SFT never sees `<|abstain|>`; Phase 2 applies verifiable outcome + risk-calibrated honesty rewards (`-2.0` max penalty for high-confidence wrong guesses).
+### Multi-Epoch Clipped GRPO RLVR (`benchmarks/bench_rlvr.py`)
 
 | Metric | SFT Only | Unclipped GRPO | Clipped GRPO (`eps=0.2`, 3 ep) |
 | :--- | :---: | :---: | :---: |
@@ -139,35 +213,15 @@ In-context key-value arithmetic with 50% missing-key traps. Phase 1 SFT never se
 | Mean Verifiable Reward | `-0.5371` | **-0.1209** | `-0.1738` |
 | Final KL Drift from SFT | `0.000` | `1.695` | **0.694** |
 
-### 4. Additional Verified Benchmarks
-
-| Benchmark | QuatBook (`Q-DeltaLOB`) | Standard Transformer |
-| :--- | :---: | :---: |
-| MQAR Recall (`W=6`, 3.67x smaller backbone) | `98.18%` (`86.7k` backbone) | `100.00%` (`318.6k` backbone) |
-| MQAR Unanswerable AUROC / Slip-Through | `1.0000` / `0.00%` (`100%` cov) | `1.0000` / `50.0%` (ungated) |
-| TinyShakespeare Val PPL (`19.3%` fewer params) | `5.08` (`413k` params) | `5.69` (`512k` params) |
-| TinyShakespeare Top-1 / Risk-Gated (`c_t > 0.5`) | `51.79%` -> `80.52%` | `48.74%` |
-| Full-Triton Prefill `N=2048` / Decode State | `17.41 ms` / `210.1 KB` | `3.50 ms` / `8,192.0 KB` |
-| Full-Triton `bf16` BPE-4k Training Throughput | `21,227 tok/s` | — |
-| Triton Fwd / Bwd vs PyTorch Autograd | `4.17e-07` / `~1e-06` | — |
-| Prefill == Streaming Decode / `3:1` Hybrid | `6.56e-07` / `6.85e-07` | — |
-| Horizontal Stitch `32 -> 64 -> 96` (`fp32`) | `2.90e-05` / `5.83e-05` | — |
-| State Rollback Diff (`clone_states`) | `0.0` (bit-exact) | — |
-| `.safetensors` Reload Diff | `0.0` (bit-exact) | — |
-
 ---
 
 ## Safetensors Bundle
 
-The repository ships a zero-pickle, HuggingFace-style `.safetensors` bundle at `checkpoints/quatbook_bpe4k/`:
-
-| File | Size | Format / Contents |
+| File | Size | Contents |
 | :--- | :---: | :--- |
-| `checkpoints/quatbook_bpe4k/model.safetensors` | `4.6 MB` | `fp32` weights (`QuatBookConfig.preset("small")`, `1,187,298` params, weight-tied `embed`/`lm_head` stored once) |
+| `checkpoints/quatbook_bpe4k/model.safetensors` | `4.6 MB` | `fp32` weights (`preset="small"`, `1,187,298` params, weight-tied stored once) |
 | `checkpoints/quatbook_bpe4k/config.json` | `365 B` | Complete `QuatBookConfig` JSON |
-| `checkpoints/quatbook_bpe4k/tokenizer.json` | `256 KB` | Rust Byte-Level BPE-4k tokenizer with special tokens |
-
-Reload check (`0.0` max abs diff on both logits and confidence):
+| `checkpoints/quatbook_bpe4k/tokenizer.json` | `256 KB` | Rust Byte-Level BPE-4k tokenizer with reserved agentic tokens |
 
 ```python
 import torch
@@ -184,61 +238,35 @@ print("logits:", out["logits"].shape, "c_t:", out["confidence"][0, -1].item())
 
 ---
 
-## Repository Layout
+## Installation & Quickstart
 
-```text
-SPEC.md                         Mathematical specification and proofs
-TESTING_AND_EVAL.md             6-tier verification matrix, eval ladder, tool-use protocol
-DEFENSE.md                      Technical FAQ addressing 10 core ML/systems/quant critiques
-train.py                        Production bf16 AMP trainer with .safetensors export
-serve.py                        3-way OpenAI-compatible router (QuatBook -> StoikovKV -> PolyStrata)
-quatbook/
-  algebra.py                    Hamilton product, qexp_safe, QLinear, QRMSNorm, QHRoPE
-  qloba.py                      Q-DeltaLOB (Chunkwise WY + GBA + O(1) state + clone())
-  full_qattn.py                 Full-context spread-gated quaternion attention (3:1 hybrid)
-  triton_qloba.py               Fused Triton Tier-1 Q-DeltaLOB (fwd + bwd)
-  triton_local.py               Fused Triton Tier-2 Local Window (fwd + zero-atomic bwd)
-  stitching.py                  Zero-seam horizontal width stitching (stitch_grow_width)
-  agent.py                      Risk-gated agent harness, SkillRegistry, ToolRegistry, rollback
-  stoikov_bridge.py             3-way HybridRiskRouter + Prometheus /metrics exporter
-  data.py                       Streaming ingestion, Byte-Level BPE, memmap shards, loss masking
-  checkpoint.py                 Zero-pickle .safetensors save/load
-  model.py                      QuatSwiGLU, QuatBookLM, presets, hybrid loss (CE + Risk + BCE)
-  baseline.py                   Matched Llama-style Standard Transformer baseline
-checkpoints/quatbook_bpe4k/     Exported model.safetensors + config.json + tokenizer.json
-tests/                          Unit, hybrid, agentic, stitching & 3-way router tests
-benchmarks/                     Scaling, MQAR, LM, WikiText-2, RLVR, stitching & 253x scripts
-```
-
----
-
-## Quickstart
-
-### Run All Tests
 ```bash
+# Install in editable mode
+pip install -e .
+
+# Run all 4 test suites (unit, hybrid/agentic, zero-seam stitching, 3-way router)
 python3 tests/test_quatbook.py
 python3 tests/test_agentic.py
 python3 tests/test_stitching.py
 python3 tests/test_stoikov_bridge.py
-```
 
-### Train with Production Memmap Shards
-```bash
+# Train with production memmap shards (presets: small, 15m, hybrid_15m, 125m, 1b)
 python3 train.py --shard-dir data/shards_bpe4k --preset small --seq-len 128 --batch-size 16 --steps 100
-```
-Presets via `QuatBookConfig.preset(...)`: `small`, `15m`, `hybrid_15m`, `125m`, `1b`.
 
-### Serve the 3-Way Risk-Gated Router (QuatBook -> StoikovKV -> PolyStrata)
-```bash
+# Run empirical benchmarks
+python3 benchmarks/bench_scaling.py
+python3 benchmarks/bench_hallucination.py
+python3 benchmarks/bench_wikitext_iso.py
+python3 benchmarks/bench_stitching.py
+python3 benchmarks/bench_param_max_100x.py
+python3 benchmarks/bench_rlvr.py
+
+# Launch 3-way risk-gated OpenAI-compatible router + Prometheus /metrics
 python3 serve.py --bundle checkpoints/quatbook_bpe4k --port 8001 \
   --stoikov-url http://127.0.0.1:8000 \
   --polystrata-url http://127.0.0.1:8080
 ```
-Exposes `/health`, `/v1/chat/completions`, `/telemetry`, and Prometheus `/metrics`.
 
----
+## License
 
-## Documentation
-- [SPEC.md](SPEC.md) — Quaternion algebra, `Q-DeltaLOB` equations, spectral contraction proof, and Risk Engine objective.
-- [TESTING_AND_EVAL.md](TESTING_AND_EVAL.md) — Verification tiers, intelligence/hallucination eval ladder, and risk-triggered tool-use protocol.
-- [DEFENSE.md](DEFENSE.md) — Peer-review defense covering the 10 toughest ML, systems, and quant critiques.
+See [LICENSE](./LICENSE) for licensing terms.

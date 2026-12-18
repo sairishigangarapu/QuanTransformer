@@ -43,6 +43,9 @@ jobs:
       - name: Run QuatBook x StoikovKV end-to-end bridge & Prometheus tests
         run: python tests/test_stoikov_bridge.py
 
+      - name: Run 3:1 Hybrid FullQAttn, rollback & agentic harness tests
+        run: python tests/test_agentic.py
+
       - name: Verify .safetensors bundle integrity & forward pass
         run: |
           python - <<'EOF'

@@ -26,6 +26,14 @@ SPECIAL_TOKENS = [
     "<|system|>",
     "<|user|>",
     "<|assistant|>",
+    "<|think|>",
+    "<|/think|>",
+    "<|tool_call|>",
+    "<|/tool_call|>",
+    "<|tool_result|>",
+    "<|/tool_result|>",
+    "<|skill|>",
+    "<|/skill|>",
 ]
 
 
@@ -84,6 +92,14 @@ class QuatBookTokenizer:
         self.bos_id = tokenizer.token_to_id("<|bos|>")
         self.eos_id = tokenizer.token_to_id("<|eos|>")
         self.abstain_id = tokenizer.token_to_id("<|abstain|>")
+        self.think_id = tokenizer.token_to_id("<|think|>")
+        self.end_think_id = tokenizer.token_to_id("<|/think|>")
+        self.tool_call_id = tokenizer.token_to_id("<|tool_call|>")
+        self.end_tool_call_id = tokenizer.token_to_id("<|/tool_call|>")
+        self.tool_result_id = tokenizer.token_to_id("<|tool_result|>")
+        self.end_tool_result_id = tokenizer.token_to_id("<|/tool_result|>")
+        self.skill_id = tokenizer.token_to_id("<|skill|>")
+        self.end_skill_id = tokenizer.token_to_id("<|/skill|>")
 
     @classmethod
     def train(
@@ -261,3 +277,32 @@ def create_dataloader(
         pin_memory=torch.cuda.is_available(),
         drop_last=True,
     )
+
+
+def build_agentic_labels(
+    token_ids: Sequence[int],
+    tokenizer: QuatBookTokenizer,
+    ignore_index: int = -100,
+) -> List[int]:
+    """Build shifted SFT target labels masking <|tool_result|>...<|/tool_result|> spans.
+
+    Ensures the model learns to emit <|think|>, <|tool_call|>, and final answers,
+    while never incurring loss for predicting external tool outputs.
+    """
+    labels = list(token_ids)
+    start_id = tokenizer.tool_result_id
+    end_id = tokenizer.end_tool_result_id
+    if start_id is None or end_id is None:
+        return labels
+
+    in_tool_result = False
+    for idx, tid in enumerate(token_ids):
+        if tid == start_id:
+            in_tool_result = True
+            labels[idx] = ignore_index
+        elif tid == end_id:
+            labels[idx] = ignore_index
+            in_tool_result = False
+        elif in_tool_result:
+            labels[idx] = ignore_index
+    return labels

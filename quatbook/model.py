@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .algebra import QLinear, QRMSNorm
+from .full_qattn import FullQAttn, FullQAttnState
 from .qloba import QLOBA, QLOBAState
+
+LayerState = Union[QLOBAState, FullQAttnState]
 
 
 @dataclass
@@ -29,6 +32,7 @@ class QuatBookConfig:
     eps0: float = 1.0                             # No-Fill cash reserve
     beta: float = 2.0                             # Softplus sharpness (annealed -> hard ReLU)
     rope_base: float = 10000.0
+    full_attn_every: int = 0                      # 0 = pure Q-DeltaLOB; 4 = 3:1 hybrid (lossless recall every 4th layer)
     tie_embeddings: bool = True                   # Weight-tied embed / lm_head with logit_scale
     risk_odds: float = 4.0                        # Deep Gambler odds o
     alpha_ce: float = 0.5                         # Anti-collapse CE floor weight
@@ -63,7 +67,13 @@ class QuatBookConfig:
                 vocab_size=vocab_size, d_quat=512, n_layers=24, n_heads=16, n_kv_heads=4,
                 window_sizes=tuple([64]*8 + [128]*16), chunk_size=64, tie_embeddings=True,
             )
-        raise ValueError(f"Unknown preset '{name}'. Choose from: small, 15m, 125m, 1b.")
+        if name == "hybrid_15m":
+            return cls(
+                vocab_size=vocab_size, d_quat=128, n_layers=8, n_heads=8, n_kv_heads=4,
+                window_sizes=(32, 32, 64, 64, 64, 64, 128, 128), chunk_size=32,
+                full_attn_every=4, tie_embeddings=True,
+            )
+        raise ValueError(f"Unknown preset '{name}'. Choose from: small, 15m, hybrid_15m, 125m, 1b.")
 
 
 class QuatSwiGLU(nn.Module):
@@ -88,20 +98,34 @@ class QuatBookBlock(nn.Module):
         super().__init__()
         depth_scale = 1.0 / math.sqrt(2.0 * cfg.n_layers)
         d_ffn = int(round(cfg.d_quat * cfg.ffn_mult))
+        self.is_full_attn = (
+            cfg.full_attn_every > 0 and (layer_idx + 1) % cfg.full_attn_every == 0
+        )
 
         self.norm1 = QRMSNorm(cfg.d_quat)
-        self.attn = QLOBA(
-            d_quat=cfg.d_quat,
-            n_heads=cfg.n_heads,
-            n_kv_heads=cfg.n_kv_heads,
-            n_slots=cfg.n_slots,
-            window_size=cfg.layer_window(layer_idx),
-            chunk_size=cfg.chunk_size,
-            eps0=cfg.eps0,
-            rope_base=cfg.rope_base,
-            out_init_scale=depth_scale,
-            beta=cfg.beta,
-        )
+        if self.is_full_attn:
+            self.attn = FullQAttn(
+                d_quat=cfg.d_quat,
+                n_heads=cfg.n_heads,
+                n_kv_heads=cfg.n_kv_heads,
+                eps0=cfg.eps0,
+                rope_base=cfg.rope_base,
+                out_init_scale=depth_scale,
+                beta=cfg.beta,
+            )
+        else:
+            self.attn = QLOBA(
+                d_quat=cfg.d_quat,
+                n_heads=cfg.n_heads,
+                n_kv_heads=cfg.n_kv_heads,
+                n_slots=cfg.n_slots,
+                window_size=cfg.layer_window(layer_idx),
+                chunk_size=cfg.chunk_size,
+                eps0=cfg.eps0,
+                rope_base=cfg.rope_base,
+                out_init_scale=depth_scale,
+                beta=cfg.beta,
+            )
         self.norm2 = QRMSNorm(cfg.d_quat)
         self.ffn = QuatSwiGLU(cfg.d_quat, d_ffn, out_init_scale=depth_scale)
 
@@ -226,8 +250,13 @@ class QuatBookLM(nn.Module):
 
     def init_states(
         self, batch_size: int, device: torch.device, dtype: torch.dtype
-    ) -> List[QLOBAState]:
+    ) -> List[LayerState]:
         return [blk.attn.init_state(batch_size, device, dtype) for blk in self.blocks]
+
+    @staticmethod
+    def clone_states(states: List[LayerState]) -> List[LayerState]:
+        """Snapshot all layer states for instant agentic rollback / branching."""
+        return [st.clone() for st in states]
 
     def decode_step(
         self, token_t: torch.Tensor, states: List[QLOBAState]

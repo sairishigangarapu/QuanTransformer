@@ -130,6 +130,18 @@ class QLOBAState:
     prev_xbar: torch.Tensor     # (B, D, 4)
     pos: int                    # Next token position index
 
+    def clone(self) -> "QLOBAState":
+        """Snapshot this layer's O(1) state for microsecond thought-branch rollback."""
+        return QLOBAState(
+            S_state=self.S_state.clone(),
+            Z_state=self.Z_state.clone(),
+            local_a_rot=self.local_a_rot.clone(),
+            local_a=self.local_a.clone(),
+            local_v=self.local_v.clone(),
+            prev_xbar=self.prev_xbar.clone(),
+            pos=self.pos,
+        )
+
 
 class QLOBA(nn.Module):
     """Two-Tier Quaternion Delta-Rule Limit-Order-Book Attention with Chunkwise WY & GBA."""

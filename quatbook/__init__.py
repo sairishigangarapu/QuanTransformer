@@ -3,6 +3,7 @@
 from .algebra import QHRoPE, QLinear, QRMSNorm, qconj, qexp_safe, qinner, qmul, qrot
 from .baseline import BaselineConfig, StandardTransformerLM
 from .checkpoint import load_safetensors_bundle, save_safetensors_bundle
+from .full_qattn import FullQAttn, FullQAttnState
 from .model import QuatBookBlock, QuatBookConfig, QuatBookLM, QuatSwiGLU
 from .qloba import QLOBA, QLOBAState
 
@@ -15,6 +16,8 @@ __all__ = [
     "QLinear",
     "QRMSNorm",
     "QHRoPE",
+    "FullQAttn",
+    "FullQAttnState",
     "QLOBA",
     "QLOBAState",
     "QuatSwiGLU",

@@ -1,0 +1,47 @@
+[
+  {
+    "model": "QuatBook-Pure",
+    "total_params": 3153954,
+    "backbone_params": 1056802,
+    "train_tok_s": 15963.0,
+    "val_ce": 4.9033,
+    "val_ppl": 134.73,
+    "val_bpb": 1.78,
+    "top1_acc": 27.33,
+    "auroc": 0.6582,
+    "ece": 0.176,
+    "sel_cov_05": 8.9,
+    "sel_acc_05": 99.97,
+    "kv_state_kb": 294.0
+  },
+  {
+    "model": "QuatBook-Hybrid",
+    "total_params": 3149818,
+    "backbone_params": 1052666,
+    "train_tok_s": 1511.0,
+    "val_ce": 4.8967,
+    "val_ppl": 133.85,
+    "val_bpb": 1.7776,
+    "top1_acc": 27.18,
+    "auroc": 0.6618,
+    "ece": 0.1745,
+    "sel_cov_05": 8.9,
+    "sel_acc_05": 99.92,
+    "kv_state_kb": 948.0
+  },
+  {
+    "model": "Standard-TF",
+    "total_params": 4118976,
+    "backbone_params": 2546112,
+    "train_tok_s": 150379.0,
+    "val_ce": 5.8597,
+    "val_ppl": 350.61,
+    "val_bpb": 2.1271,
+    "top1_acc": 22.09,
+    "auroc": 0.8528,
+    "ece": 0.0134,
+    "sel_cov_05": 11.5,
+    "sel_acc_05": 93.6,
+    "kv_state_kb": 2304.0
+  }
+]

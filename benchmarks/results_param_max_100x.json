@@ -1,7 +1,7 @@
 {
   "base_params": 1534454,
-  "final_multiplier": 87.31,
-  "total_s": 48.7,
+  "final_multiplier": 252.99,
+  "total_s": 49.7,
   "stages": [
     {
       "stage": "S1 d=32  (1x)",
@@ -9,23 +9,23 @@
       "d_real": 128,
       "params": 1534454,
       "multiplier": 1.0,
-      "tok_s": 5102.0,
+      "tok_s": 4748.0,
       "peak_vram_gb": 0.38,
       "seam_delta_ppl": 0.0,
-      "val_ce": 6.4888,
-      "val_ppl": 657.71
+      "val_ce": 7.9325,
+      "val_ppl": 2786.43
     },
     {
-      "stage": "S2 d=64  (2.7x)",
+      "stage": "S2 d=64  (2.6x)",
       "d_quat": 64,
       "d_real": 256,
       "params": 4030554,
       "multiplier": 2.63,
-      "tok_s": 5272.0,
+      "tok_s": 5527.0,
       "peak_vram_gb": 0.62,
-      "seam_delta_ppl": 0.075,
-      "val_ce": 6.2826,
-      "val_ppl": 535.16
+      "seam_delta_ppl": 0.404,
+      "val_ce": 7.3801,
+      "val_ppl": 1603.7
     },
     {
       "stage": "S3 d=128 (7.8x)",
@@ -33,11 +33,11 @@
       "d_real": 512,
       "params": 11911970,
       "multiplier": 7.76,
-      "tok_s": 4407.0,
-      "peak_vram_gb": 1.15,
-      "seam_delta_ppl": 0.058,
-      "val_ce": 6.1927,
-      "val_ppl": 489.15
+      "tok_s": 5507.0,
+      "peak_vram_gb": 1.14,
+      "seam_delta_ppl": -0.061,
+      "val_ce": 7.0972,
+      "val_ppl": 1208.53
     },
     {
       "stage": "S4 d=256 (25x)",
@@ -45,23 +45,47 @@
       "d_real": 1024,
       "params": 37699674,
       "multiplier": 24.57,
-      "tok_s": 1723.0,
-      "peak_vram_gb": 1.4,
-      "seam_delta_ppl": 7.07,
-      "val_ce": 6.198,
-      "val_ppl": 491.75
+      "tok_s": 2640.0,
+      "peak_vram_gb": 1.38,
+      "seam_delta_ppl": 2.497,
+      "val_ce": 6.9511,
+      "val_ppl": 1044.29
     },
     {
-      "stage": "S5 d=512 (~90x)",
+      "stage": "S5 d=512 (87x)",
       "d_quat": 512,
       "d_real": 2048,
       "params": 133970722,
       "multiplier": 87.31,
-      "tok_s": 697.0,
-      "peak_vram_gb": 3.02,
-      "seam_delta_ppl": -0.007,
-      "val_ce": 6.198,
-      "val_ppl": 491.76
+      "tok_s": 1032.0,
+      "peak_vram_gb": 2.99,
+      "seam_delta_ppl": 0.122,
+      "val_ce": 6.9039,
+      "val_ppl": 996.2
+    },
+    {
+      "stage": "S6 d=768 (190x)",
+      "d_quat": 768,
+      "d_real": 3072,
+      "params": 288814570,
+      "multiplier": 188.22,
+      "tok_s": 189.0,
+      "peak_vram_gb": 5.48,
+      "seam_delta_ppl": -0.048,
+      "val_ce": 6.9328,
+      "val_ppl": 1025.38
+    },
+    {
+      "stage": "S7 d=896 (256x)",
+      "d_quat": 896,
+      "d_real": 3584,
+      "params": 388201294,
+      "multiplier": 252.99,
+      "tok_s": 122.0,
+      "peak_vram_gb": 7.26,
+      "seam_delta_ppl": 0.164,
+      "val_ce": 6.9162,
+      "val_ppl": 1008.5
     }
   ]
 }

@@ -9,12 +9,12 @@
     "conf_trap": 0.5386
   },
   "sft_plus_rlvr": {
-    "solvable_acc_pct": 53.91,
-    "trap_abstain_pct": 11.33,
-    "trap_halluc_pct": 88.67,
-    "high_conf_halluc_pct": 1.56,
-    "mean_reward": -0.1209,
-    "conf_solvable": 0.2813,
-    "conf_trap": 0.2686
+    "solvable_acc_pct": 55.08,
+    "trap_abstain_pct": 0.0,
+    "trap_halluc_pct": 100.0,
+    "high_conf_halluc_pct": 0.78,
+    "mean_reward": -0.1738,
+    "conf_solvable": 0.2544,
+    "conf_trap": 0.2482
   }
 }

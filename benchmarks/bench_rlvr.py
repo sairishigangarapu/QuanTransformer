@@ -192,64 +192,83 @@ def main() -> None:
         p.requires_grad_(False)
 
     # ------------------------------------------------------------------
-    # Phase 2: GRPO-style RLVR with Risk-Calibrated Honesty Rewards
+    # Phase 2: Multi-Epoch Clipped GRPO RLVR with Risk-Calibrated Rewards
     # ------------------------------------------------------------------
-    rlvr_steps = 350
+    rlvr_steps = 200
+    grpo_epochs = 3
+    clip_eps = 0.2
     group_size = 8
     kl_beta = 0.08
-    opt_rl = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.0)
-    print(f"\nPhase 2: GRPO RLVR ({rlvr_steps} steps, G={group_size}, kl_beta={kl_beta}, with <|abstain|> exploration)...")
+    opt_rl = torch.optim.AdamW(model.parameters(), lr=1.0e-3, weight_decay=0.0)
+    print(
+        f"\nPhase 2: Clipped GRPO RLVR ({rlvr_steps} steps x {grpo_epochs} epochs, "
+        f"clip_eps={clip_eps}, G={group_size}, kl_beta={kl_beta})..."
+    )
 
     model.train()
     for step in range(1, rlvr_steps + 1):
         prompts, target, is_trap = sample_rlvr_batch(48, n_pairs, dev, gen)
         bsz = prompts.shape[0]
 
-        opt_rl.zero_grad(set_to_none=True)
-        out = model(prompts)
-        logits = out["logits"][:, -1]              # (B, V)
-        conf = out["confidence"][:, -1]            # (B,)
-        log_probs = F.log_softmax(logits.float(), dim=-1)
-        probs = torch.exp(log_probs)
-
+        # Sample G rollouts & freeze old_log_probs + ref_log_probs once per batch
         with torch.no_grad():
+            old_out = model(prompts)
+            old_logits = old_out["logits"][:, -1]
+            old_conf = old_out["confidence"][:, -1]
+            old_log_probs = F.log_softmax(old_logits.float(), dim=-1)
+            old_probs = torch.exp(old_log_probs)
+
             ref_logits = ref_model(prompts)["logits"][:, -1]
             ref_log_probs = F.log_softmax(ref_logits.float(), dim=-1)
-            # Sample G rollouts per prompt; force 1 slot to explore <|abstain|> only on first half
-            actions = torch.multinomial(probs, num_samples=group_size, replacement=True)  # (B, G)
+
+            actions = torch.multinomial(old_probs, num_samples=group_size, replacement=True)
             if step <= rlvr_steps // 2:
                 actions[:, 0] = ABSTAIN_TOK
+            old_chosen_logp = old_log_probs.gather(1, actions)
+
             rewards = compute_verifiable_reward(
                 actions,
-                conf.detach().unsqueeze(1).expand(bsz, group_size),
+                old_conf.unsqueeze(1).expand(bsz, group_size),
                 target.unsqueeze(1).expand(bsz, group_size),
                 is_trap.unsqueeze(1).expand(bsz, group_size),
             )
             mean_r = rewards.mean(dim=1, keepdim=True)
             std_r = rewards.std(dim=1, keepdim=True).clamp(min=1e-4)
-            adv = (rewards - mean_r) / std_r  # Group-relative advantages (B, G)
-
-        # Policy gradient loss
-        chosen_logp = log_probs.gather(1, actions)  # (B, G)
-        pg_loss = -(adv * chosen_logp).mean()
-
-        # KL penalty to SFT reference policy (keeps base arithmetic knowledge sharp!)
-        kl = (probs * (log_probs - ref_log_probs)).sum(dim=-1).mean()
-
-        # Direct Risk-Head calibration reward: match c_t to exact P(rollout is right!)
-        with torch.no_grad():
+            adv = (rewards - mean_r) / std_r
             rollout_ok = ((~is_trap).unsqueeze(1) & (actions == target.unsqueeze(1))).float().mean(dim=1)
-        cal_rl = F.binary_cross_entropy(conf.float().clamp(1e-5, 1.0 - 1e-5), rollout_ok)
 
-        loss = pg_loss + kl_beta * kl + 0.5 * cal_rl
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt_rl.step()
+        # Reuse the rollout batch for grpo_epochs clipped PPO/GRPO inner updates
+        last_kl, last_cal, last_clip = 0.0, 0.0, 0.0
+        for _ in range(grpo_epochs):
+            opt_rl.zero_grad(set_to_none=True)
+            out = model(prompts)
+            logits = out["logits"][:, -1]
+            conf = out["confidence"][:, -1]
+            log_probs = F.log_softmax(logits.float(), dim=-1)
+            probs = torch.exp(log_probs)
+
+            chosen_logp = log_probs.gather(1, actions)
+            ratio = torch.exp((chosen_logp - old_chosen_logp).clamp(-10.0, 10.0))
+            surr1 = ratio * adv
+            surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+            pg_loss = -torch.min(surr1, surr2).mean()
+
+            kl = (probs * (log_probs - ref_log_probs)).sum(dim=-1).mean()
+            cal_rl = F.binary_cross_entropy(conf.float().clamp(1e-5, 1.0 - 1e-5), rollout_ok)
+
+            loss = pg_loss + kl_beta * kl + 0.5 * cal_rl
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt_rl.step()
+
+            last_kl = kl.item()
+            last_cal = cal_rl.item()
+            last_clip = ((ratio - 1.0).abs() > clip_eps).float().mean().item() * 100.0
 
         if step % 50 == 0 or step == rlvr_steps:
             print(
                 f"  RLVR step {step:3d}/{rlvr_steps} | mean_R={rewards.mean().item():+.3f} "
-                f"| KL={kl.item():.3f} | Cal={cal_rl.item():.3f}"
+                f"| clip={last_clip:4.1f}% | KL={last_kl:.3f} | Cal={last_cal:.3f}"
             )
 
     rlvr_metrics = evaluate(model, n_pairs, dev)

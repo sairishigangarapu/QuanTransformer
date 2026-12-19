@@ -14,6 +14,7 @@ Mirrors Llama-3 / Qwen2.5 / DeepSeek-V3 training mechanics at laptop RTX 4060 sc
 
 from __future__ import annotations
 
+import argparse
 import math
 from pathlib import Path
 import sys
@@ -175,13 +176,33 @@ SFT_EXAMPLES: List[Tuple[str, str, bool]] = [
         True,
     ),
     (
+        "Look up the latest live stock price of AAPL today:",
+        '<|tool_call|>{"name":"web_search","args":{"query":"AAPL stock price today"}}<|/tool_call|>',
+        True,
+    ),
+    (
+        "Look up the latest live stock price of NVDA right now:",
+        '<|tool_call|>{"name":"web_search","args":{"query":"NVDA stock price today"}}<|/tool_call|>',
+        True,
+    ),
+    (
         "Check the current weather forecast in Tokyo right now:",
         '<|tool_call|>{"name":"web_search","args":{"query":"current weather Tokyo"}}<|/tool_call|>',
         True,
     ),
     (
+        "Check the current weather forecast in London right now:",
+        '<|tool_call|>{"name":"web_search","args":{"query":"current weather London"}}<|/tool_call|>',
+        True,
+    ),
+    (
         "Read the contents of quatbook/algebra.py in the workspace:",
         '<|tool_call|>{"name":"read_file","args":{"path":"quatbook/algebra.py"}}<|/tool_call|>',
+        True,
+    ),
+    (
+        "Read the contents of README.md in the workspace:",
+        '<|tool_call|>{"name":"read_file","args":{"path":"README.md"}}<|/tool_call|>',
         True,
     ),
     (
@@ -286,19 +307,32 @@ def stream_generate(
 
 
 def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--d-quat", type=int, default=128)
+    p.add_argument("--n-layers", type=int, default=8)
+    p.add_argument("--n-heads", type=int, default=8)
+    p.add_argument("--n-kv-heads", type=int, default=2)
+    p.add_argument("--pre-steps", type=int, default=220)
+    p.add_argument("--sft-steps", type=int, default=200)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--out-dir", type=str, default="checkpoints/quatbook_9m_instruct")
+    args = p.parse_args()
+
     shard_dir = Path("/mnt/storage/Projects/Transformer/data/shards_wt2_bpe8k")
     tok = QuatBookTokenizer.load(shard_dir / "tokenizer.json")
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = dev.type == "cuda" and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
 
+    win = tuple([32] * (args.n_layers // 2) + [64] * (args.n_layers - args.n_layers // 2))
     cfg = QuatBookConfig(
         vocab_size=tok.vocab_size,
-        d_quat=128,
-        n_layers=8,
-        n_heads=8,
-        n_kv_heads=2,
-        window_sizes=(32, 32, 32, 32, 64, 64, 64, 64),
+        d_quat=args.d_quat,
+        n_layers=args.n_layers,
+        n_heads=args.n_heads,
+        n_kv_heads=args.n_kv_heads,
+        window_sizes=win,
         chunk_size=32,
         tie_embeddings=True,
         alpha_ce=0.75,
@@ -308,82 +342,95 @@ def main() -> None:
     torch.manual_seed(42)
     model = QuatBookLM(cfg).to(dev)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"=== QUATBOOK 9.53M INSTRUCT + REFUSAL/TOOL SFT ({n_params:,} params | {dev}) ===")
+    print(
+        f"=== QUATBOOK INSTRUCT + REFUSAL/TOOL SFT ({n_params:,} params | "
+        f"d_real={4*args.d_quat} | L={args.n_layers} | {dev}) ==="
+    )
 
     # Stage 1: Base Pretraining on WikiText-2 BPE-8k
-    pre_steps = 220
-    train_dl = create_dataloader(shard_dir, "train", seq_len=192, batch_size=8, shuffle=True, num_workers=2)
+    pre_steps = args.pre_steps
+    train_dl = create_dataloader(shard_dir, "train", seq_len=192, batch_size=args.batch_size, shuffle=True, num_workers=2)
     train_iter = iter(train_dl)
-    opt_pre = torch.optim.AdamW(model.parameters(), lr=2.0e-3, betas=(0.9, 0.95), weight_decay=0.1)
-    sched_pre = torch.optim.lr_scheduler.LambdaLR(opt_pre, lambda s: lr_lambda(s, 20, pre_steps))
+    opt_pre = torch.optim.AdamW(model.parameters(), lr=1.5e-3, betas=(0.9, 0.95), weight_decay=0.1)
+    sched_pre = torch.optim.lr_scheduler.LambdaLR(opt_pre, lambda s: lr_lambda(s, max(10, pre_steps // 10), pre_steps))
 
     model.train()
     t0 = time.perf_counter()
     for step in range(1, pre_steps + 1):
         model.set_beta(2.0 + 6.0 * (step / pre_steps))
-        try:
-            x, y = next(train_iter)
-        except StopIteration:
-            train_iter = iter(train_dl)
-            x, y = next(train_iter)
-        x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
         opt_pre.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-            out = model(x)
-            losses = model.compute_loss(out["logits"], y, out["confidence"])
-        losses["loss"].backward()
+        ce_acc, cal_acc = 0.0, 0.0
+        for _ in range(args.grad_accum):
+            try:
+                x, y = next(train_iter)
+            except StopIteration:
+                train_iter = iter(train_dl)
+                x, y = next(train_iter)
+            x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
+            with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                out = model(x)
+                losses = model.compute_loss(out["logits"], y, out["confidence"])
+                loss = losses["loss"] / args.grad_accum
+            loss.backward()
+            ce_acc += losses["ce_loss"].item() / args.grad_accum
+            cal_acc += losses["cal_loss"].item() / args.grad_accum
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt_pre.step()
         sched_pre.step()
-        if step % 110 == 0 or step == pre_steps:
-            print(f"  Pretrain {step:3d}/{pre_steps} | CE={losses['ce_loss'].item():.3f} | Cal={losses['cal_loss'].item():.3f} ({time.perf_counter()-t0:.1f}s)", flush=True)
+        if step % max(1, pre_steps // 2) == 0 or step == pre_steps:
+            print(f"  Pretrain {step:3d}/{pre_steps} | CE={ce_acc:.3f} | Cal={cal_acc:.3f} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
     # Stage 2: Chat + Refusal (<|abstain|>) + Tool-Call SFT with epistemic c_t separation
-    sft_steps = 200
+    sft_steps = args.sft_steps
     x_sft, y_sft, is_ref_mask = encode_sft_batch(SFT_EXAMPLES, tok, max_len=256, device=dev)
-    opt_sft = torch.optim.AdamW(model.parameters(), lr=9.0e-4, betas=(0.9, 0.95), weight_decay=0.05)
-    sched_sft = torch.optim.lr_scheduler.LambdaLR(opt_sft, lambda s: lr_lambda(s, 20, sft_steps))
+    opt_sft = torch.optim.AdamW(model.parameters(), lr=7.0e-4, betas=(0.9, 0.95), weight_decay=0.05)
+    sched_sft = torch.optim.lr_scheduler.LambdaLR(opt_sft, lambda s: lr_lambda(s, max(10, sft_steps // 10), sft_steps))
 
+    # Micro-batch SFT if sequence/model is larger so VRAM stays comfortably under 8 GB
+    sft_bs = min(len(SFT_EXAMPLES), 14)
     t1 = time.perf_counter()
     for step in range(1, sft_steps + 1):
         opt_sft.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-            out = model(x_sft)
-            logits = out["logits"]
-            conf = out["confidence"]
+        n_mb = (len(SFT_EXAMPLES) + sft_bs - 1) // sft_bs
+        ce_acc, cal_acc = 0.0, 0.0
+        for mb in range(n_mb):
+            xs = x_sft[mb * sft_bs : (mb + 1) * sft_bs]
+            ys = y_sft[mb * sft_bs : (mb + 1) * sft_bs]
+            ms = is_ref_mask[mb * sft_bs : (mb + 1) * sft_bs]
+            with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                out = model(xs)
+                valid = ys != -100
+                v_logits = out["logits"][valid]
+                v_targets = ys[valid]
+                v_conf = out["confidence"][valid]
+                v_is_ref = ms[valid]
 
-            valid = y_sft != -100
-            v_logits = logits[valid]
-            v_targets = y_sft[valid]
-            v_conf = conf[valid]
-            v_is_ref = is_ref_mask[valid]
-
-            ce_loss = F.cross_entropy(v_logits, v_targets)
-            # Epistemic Risk Target: grounded spans -> 1[argmax==y]; refusal/tool spans -> 0.0!
-            with torch.no_grad():
-                correct = (v_logits.argmax(dim=-1) == v_targets).float()
-                epistemic_target = torch.where(v_is_ref, torch.zeros_like(correct), correct)
-            with torch.autocast(device_type=dev.type, enabled=False):
-                cal_loss = F.binary_cross_entropy(
-                    v_conf.float().clamp(1e-5, 1.0 - 1e-5), epistemic_target
-                )
-            loss = ce_loss + 1.0 * cal_loss
-
-        loss.backward()
+                ce_loss = F.cross_entropy(v_logits, v_targets)
+                with torch.no_grad():
+                    correct = (v_logits.argmax(dim=-1) == v_targets).float()
+                    epistemic_target = torch.where(v_is_ref, torch.zeros_like(correct), correct)
+                with torch.autocast(device_type=dev.type, enabled=False):
+                    cal_loss = F.binary_cross_entropy(
+                        v_conf.float().clamp(1e-5, 1.0 - 1e-5), epistemic_target
+                    )
+                loss = (ce_loss + 1.0 * cal_loss) / n_mb
+            loss.backward()
+            ce_acc += ce_loss.item() / n_mb
+            cal_acc += cal_loss.item() / n_mb
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt_sft.step()
         sched_sft.step()
-        if step % 50 == 0 or step == sft_steps:
-            print(f"  SFT      {step:3d}/{sft_steps} | CE={ce_loss.item():.3f} | EpistemicCal={cal_loss.item():.3f} ({time.perf_counter()-t1:.1f}s)", flush=True)
+        if step % max(1, sft_steps // 4) == 0 or step == sft_steps:
+            print(f"  SFT      {step:3d}/{sft_steps} | CE={ce_acc:.3f} | EpistemicCal={cal_acc:.3f} ({time.perf_counter()-t1:.1f}s)", flush=True)
 
-    bundle_dir = Path("/mnt/storage/Projects/Transformer/checkpoints/quatbook_9m_instruct")
+    bundle_dir = Path(args.out_dir)
     w_path = save_safetensors_bundle(
         model,
         out_dir=bundle_dir,
         tokenizer_path=shard_dir / "tokenizer.json",
         metadata={"stage": "pretrain+sft+refusal+tools", "params": n_params},
     )
-    print(f"\nSaved upgraded .safetensors bundle -> {w_path} ({w_path.stat().st_size / 1e6:.2f} MB)")
+    print(f"\nSaved .safetensors bundle -> {w_path} ({w_path.stat().st_size / 1e6:.2f} MB)")
 
 
 if __name__ == "__main__":

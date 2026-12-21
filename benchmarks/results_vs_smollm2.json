@@ -1,0 +1,124 @@
+{
+  "smollm2_360m": {
+    "name": "SmolLM2-360M-Instruct",
+    "params": 361821120,
+    "weight_mb": 704.1,
+    "prefill": {
+      "256": {
+        "ms": 14.83,
+        "tok_s": 17259.3,
+        "peak_vram_mb": 780.7,
+        "kv_mb": 10.0
+      },
+      "512": {
+        "ms": 24.39,
+        "tok_s": 20991.6,
+        "peak_vram_mb": 849.1,
+        "kv_mb": 20.0
+      },
+      "1024": {
+        "ms": 41.58,
+        "tok_s": 24627.7,
+        "peak_vram_mb": 986.1,
+        "kv_mb": 40.0
+      },
+      "2048": {
+        "ms": 89.8,
+        "tok_s": 22805.6,
+        "peak_vram_mb": 1260.4,
+        "kv_mb": 80.0
+      },
+      "4096": {
+        "ms": 203.6,
+        "tok_s": 20117.6,
+        "peak_vram_mb": 1810.7,
+        "kv_mb": 160.0
+      }
+    },
+    "decode_tok_s": 88.1,
+    "decode_ms_per_tok": 11.35
+  },
+  "quatbook_388m": {
+    "name": "QuatBook-388M",
+    "params": 388201294,
+    "weight_mb": 774.2,
+    "modes": {
+      "auto (exact)": {
+        "prefill": {
+          "256": {
+            "ms": 72.42,
+            "tok_s": 3535.0,
+            "peak_vram_mb": 841.4,
+            "state_mb": 2.482
+          },
+          "512": {
+            "ms": 147.74,
+            "tok_s": 3465.5,
+            "peak_vram_mb": 902.9,
+            "state_mb": 2.482
+          },
+          "1024": {
+            "ms": 291.32,
+            "tok_s": 3515.1,
+            "peak_vram_mb": 959.5,
+            "state_mb": 2.482
+          },
+          "2048": {
+            "ms": 559.07,
+            "tok_s": 3663.2,
+            "peak_vram_mb": 1104.2,
+            "state_mb": 2.482
+          },
+          "4096": {
+            "ms": 1154.9,
+            "tok_s": 3546.6,
+            "peak_vram_mb": 1397.5,
+            "state_mb": 2.482
+          }
+        },
+        "decode_eager_tok_s": 24.2,
+        "decode_eager_ms": 41.24,
+        "decode_cudagraph_tok_s": 90.1,
+        "decode_cudagraph_ms": 11.09
+      },
+      "auto + fast-T2": {
+        "prefill": {
+          "256": {
+            "ms": 57.87,
+            "tok_s": 4423.9,
+            "peak_vram_mb": 852.1,
+            "state_mb": 2.482
+          },
+          "512": {
+            "ms": 115.48,
+            "tok_s": 4433.8,
+            "peak_vram_mb": 913.5,
+            "state_mb": 2.482
+          },
+          "1024": {
+            "ms": 223.37,
+            "tok_s": 4584.3,
+            "peak_vram_mb": 970.6,
+            "state_mb": 2.482
+          },
+          "2048": {
+            "ms": 423.33,
+            "tok_s": 4837.8,
+            "peak_vram_mb": 1114.9,
+            "state_mb": 2.482
+          },
+          "4096": {
+            "ms": 872.62,
+            "tok_s": 4693.9,
+            "peak_vram_mb": 1408.1,
+            "state_mb": 2.482
+          }
+        },
+        "decode_eager_tok_s": 29.9,
+        "decode_eager_ms": 33.46,
+        "decode_cudagraph_tok_s": 108.1,
+        "decode_cudagraph_ms": 9.25
+      }
+    }
+  }
+}

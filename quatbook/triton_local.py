@@ -563,6 +563,280 @@ class _TritonQLocalWindowFn(torch.autograd.Function):
         )
 
 
+@triton.jit
+def _qlocal_window_norot_fwd_kernel(
+    Brot_ptr, Arot_ptr, V_ptr, Tau_ptr,
+    Ynum_ptr, Esum_ptr,
+    N, beta, W: tl.constexpr, DH: tl.constexpr, BD: tl.constexpr,
+    H: tl.constexpr, N_REP: tl.constexpr,
+    SCALE: tl.constexpr,
+):
+    """Fast rotation-free Tier-2 Local Window forward (no un-rotated B/A loads, no qexp/qrot)."""
+    pid_bh = tl.program_id(0)
+    t = tl.program_id(1)
+
+    b_idx = pid_bh // H
+    h_idx = pid_bh % H
+    h_kv = h_idx // N_REP
+    H_kv = H // N_REP
+    pid_bkv = b_idx * H_kv + h_kv
+
+    offs_d = tl.arange(0, BD)
+    mask_d = offs_d < DH
+    stride_n = DH * 4
+
+    base_q = pid_bh * N * stride_n + t * stride_n + offs_d * 4
+    brr = tl.load(Brot_ptr + base_q + 0, mask=mask_d, other=0.0)
+    bri = tl.load(Brot_ptr + base_q + 1, mask=mask_d, other=0.0)
+    brj = tl.load(Brot_ptr + base_q + 2, mask=mask_d, other=0.0)
+    brk = tl.load(Brot_ptr + base_q + 3, mask=mask_d, other=0.0)
+
+    tau_t = tl.load(Tau_ptr + pid_bh * N + t)
+
+    yr_acc = tl.zeros((BD,), dtype=tl.float32)
+    yi_acc = tl.zeros((BD,), dtype=tl.float32)
+    yj_acc = tl.zeros((BD,), dtype=tl.float32)
+    yk_acc = tl.zeros((BD,), dtype=tl.float32)
+    esum = 0.0
+
+    base_kv = pid_bkv * N * stride_n
+    for k in range(0, W):
+        j = t - (W - 1) + k
+        if j >= 0:
+            off_j = base_kv + j * stride_n + offs_d * 4
+            arr = tl.load(Arot_ptr + off_j + 0, mask=mask_d, other=0.0)
+            ari = tl.load(Arot_ptr + off_j + 1, mask=mask_d, other=0.0)
+            arj = tl.load(Arot_ptr + off_j + 2, mask=mask_d, other=0.0)
+            ark = tl.load(Arot_ptr + off_j + 3, mask=mask_d, other=0.0)
+
+            loc_re = tl.sum(brr * arr + bri * ari + brj * arj + brk * ark, axis=0) * SCALE
+            e = _spread_act_triton(loc_re - tau_t, beta)
+            esum += e
+
+            vr = tl.load(V_ptr + off_j + 0, mask=mask_d, other=0.0)
+            vi = tl.load(V_ptr + off_j + 1, mask=mask_d, other=0.0)
+            vj = tl.load(V_ptr + off_j + 2, mask=mask_d, other=0.0)
+            vk = tl.load(V_ptr + off_j + 3, mask=mask_d, other=0.0)
+
+            yr_acc += e * vr
+            yi_acc += e * vi
+            yj_acc += e * vj
+            yk_acc += e * vk
+
+    tl.store(Ynum_ptr + base_q + 0, yr_acc, mask=mask_d)
+    tl.store(Ynum_ptr + base_q + 1, yi_acc, mask=mask_d)
+    tl.store(Ynum_ptr + base_q + 2, yj_acc, mask=mask_d)
+    tl.store(Ynum_ptr + base_q + 3, yk_acc, mask=mask_d)
+    tl.store(Esum_ptr + pid_bh * N + t, esum)
+
+
+@triton.jit
+def _qlocal_window_norot_bwd_q_kernel(
+    Brot_ptr, Arot_ptr, V_ptr, Tau_ptr,
+    dYnum_ptr, dEsum_ptr,
+    dBrot_ptr, dTau_ptr,
+    N, beta, W: tl.constexpr, DH: tl.constexpr, BD: tl.constexpr,
+    H: tl.constexpr, N_REP: tl.constexpr,
+    SCALE: tl.constexpr,
+):
+    pid_bh = tl.program_id(0)
+    t = tl.program_id(1)
+    b_idx = pid_bh // H
+    h_idx = pid_bh % H
+    h_kv = h_idx // N_REP
+    H_kv = H // N_REP
+    pid_bkv = b_idx * H_kv + h_kv
+
+    offs_d = tl.arange(0, BD)
+    mask_d = offs_d < DH
+    stride_n = DH * 4
+    base_q = pid_bh * N * stride_n + t * stride_n + offs_d * 4
+
+    brr = tl.load(Brot_ptr + base_q + 0, mask=mask_d, other=0.0)
+    bri = tl.load(Brot_ptr + base_q + 1, mask=mask_d, other=0.0)
+    brj = tl.load(Brot_ptr + base_q + 2, mask=mask_d, other=0.0)
+    brk = tl.load(Brot_ptr + base_q + 3, mask=mask_d, other=0.0)
+    tau_t = tl.load(Tau_ptr + pid_bh * N + t)
+
+    dyr = tl.load(dYnum_ptr + base_q + 0, mask=mask_d, other=0.0)
+    dyi = tl.load(dYnum_ptr + base_q + 1, mask=mask_d, other=0.0)
+    dyj = tl.load(dYnum_ptr + base_q + 2, mask=mask_d, other=0.0)
+    dyk = tl.load(dYnum_ptr + base_q + 3, mask=mask_d, other=0.0)
+    desum = tl.load(dEsum_ptr + pid_bh * N + t)
+
+    dbrr = tl.zeros((BD,), dtype=tl.float32)
+    dbri = tl.zeros((BD,), dtype=tl.float32)
+    dbrj = tl.zeros((BD,), dtype=tl.float32)
+    dbrk = tl.zeros((BD,), dtype=tl.float32)
+    dtau = 0.0
+
+    base_kv = pid_bkv * N * stride_n
+    for k in range(0, W):
+        j = t - (W - 1) + k
+        if j >= 0:
+            off_j = base_kv + j * stride_n + offs_d * 4
+            arr = tl.load(Arot_ptr + off_j + 0, mask=mask_d, other=0.0)
+            ari = tl.load(Arot_ptr + off_j + 1, mask=mask_d, other=0.0)
+            arj = tl.load(Arot_ptr + off_j + 2, mask=mask_d, other=0.0)
+            ark = tl.load(Arot_ptr + off_j + 3, mask=mask_d, other=0.0)
+
+            vr = tl.load(V_ptr + off_j + 0, mask=mask_d, other=0.0)
+            vi = tl.load(V_ptr + off_j + 1, mask=mask_d, other=0.0)
+            vj = tl.load(V_ptr + off_j + 2, mask=mask_d, other=0.0)
+            vk = tl.load(V_ptr + off_j + 3, mask=mask_d, other=0.0)
+
+            loc_re = tl.sum(brr * arr + bri * ari + brj * arj + brk * ark, axis=0) * SCALE
+            de = tl.sum(dyr * vr + dyi * vi + dyj * vj + dyk * vk, axis=0) + desum
+            dz = de * _spread_act_bwd_triton(loc_re - tau_t, beta)
+
+            dtau -= dz
+            coeff = dz * SCALE
+            dbrr += coeff * arr
+            dbri += coeff * ari
+            dbrj += coeff * arj
+            dbrk += coeff * ark
+
+    tl.store(dBrot_ptr + base_q + 0, dbrr, mask=mask_d)
+    tl.store(dBrot_ptr + base_q + 1, dbri, mask=mask_d)
+    tl.store(dBrot_ptr + base_q + 2, dbrj, mask=mask_d)
+    tl.store(dBrot_ptr + base_q + 3, dbrk, mask=mask_d)
+    tl.store(dTau_ptr + pid_bh * N + t, dtau)
+
+
+@triton.jit
+def _qlocal_window_norot_bwd_kv_kernel(
+    Brot_ptr, Arot_ptr, V_ptr, Tau_ptr,
+    dYnum_ptr, dEsum_ptr,
+    dArot_ptr, dV_ptr,
+    N, beta, W: tl.constexpr, DH: tl.constexpr, BD: tl.constexpr,
+    H: tl.constexpr, N_REP: tl.constexpr,
+    SCALE: tl.constexpr,
+):
+    pid_bkv = tl.program_id(0)
+    j = tl.program_id(1)
+    H_kv = H // N_REP
+    b_idx = pid_bkv // H_kv
+    h_kv = pid_bkv % H_kv
+
+    offs_d = tl.arange(0, BD)
+    mask_d = offs_d < DH
+    stride_n = DH * 4
+    off_j = pid_bkv * N * stride_n + j * stride_n + offs_d * 4
+
+    arr = tl.load(Arot_ptr + off_j + 0, mask=mask_d, other=0.0)
+    ari = tl.load(Arot_ptr + off_j + 1, mask=mask_d, other=0.0)
+    arj = tl.load(Arot_ptr + off_j + 2, mask=mask_d, other=0.0)
+    ark = tl.load(Arot_ptr + off_j + 3, mask=mask_d, other=0.0)
+
+    vr = tl.load(V_ptr + off_j + 0, mask=mask_d, other=0.0)
+    vi = tl.load(V_ptr + off_j + 1, mask=mask_d, other=0.0)
+    vj = tl.load(V_ptr + off_j + 2, mask=mask_d, other=0.0)
+    vk = tl.load(V_ptr + off_j + 3, mask=mask_d, other=0.0)
+
+    darr = tl.zeros((BD,), dtype=tl.float32)
+    dari = tl.zeros((BD,), dtype=tl.float32)
+    darj = tl.zeros((BD,), dtype=tl.float32)
+    dark = tl.zeros((BD,), dtype=tl.float32)
+    dvr = tl.zeros((BD,), dtype=tl.float32)
+    dvi = tl.zeros((BD,), dtype=tl.float32)
+    dvj = tl.zeros((BD,), dtype=tl.float32)
+    dvk = tl.zeros((BD,), dtype=tl.float32)
+
+    for rep in range(0, N_REP):
+        h_idx = h_kv * N_REP + rep
+        pid_bh = b_idx * H + h_idx
+        for k in range(0, W):
+            t = j + k
+            if t < N:
+                base_q = pid_bh * N * stride_n + t * stride_n + offs_d * 4
+                brr = tl.load(Brot_ptr + base_q + 0, mask=mask_d, other=0.0)
+                bri = tl.load(Brot_ptr + base_q + 1, mask=mask_d, other=0.0)
+                brj = tl.load(Brot_ptr + base_q + 2, mask=mask_d, other=0.0)
+                brk = tl.load(Brot_ptr + base_q + 3, mask=mask_d, other=0.0)
+                tau_t = tl.load(Tau_ptr + pid_bh * N + t)
+
+                dyr = tl.load(dYnum_ptr + base_q + 0, mask=mask_d, other=0.0)
+                dyi = tl.load(dYnum_ptr + base_q + 1, mask=mask_d, other=0.0)
+                dyj = tl.load(dYnum_ptr + base_q + 2, mask=mask_d, other=0.0)
+                dyk = tl.load(dYnum_ptr + base_q + 3, mask=mask_d, other=0.0)
+                desum = tl.load(dEsum_ptr + pid_bh * N + t)
+
+                loc_re = tl.sum(brr * arr + bri * ari + brj * arj + brk * ark, axis=0) * SCALE
+                e = _spread_act_triton(loc_re - tau_t, beta)
+                de = tl.sum(dyr * vr + dyi * vi + dyj * vj + dyk * vk, axis=0) + desum
+                dz = de * _spread_act_bwd_triton(loc_re - tau_t, beta)
+
+                dvr += e * dyr
+                dvi += e * dyi
+                dvj += e * dyj
+                dvk += e * dyk
+
+                coeff = dz * SCALE
+                darr += coeff * brr
+                dari += coeff * bri
+                darj += coeff * brj
+                dark += coeff * brk
+
+    tl.store(dArot_ptr + off_j + 0, darr, mask=mask_d)
+    tl.store(dArot_ptr + off_j + 1, dari, mask=mask_d)
+    tl.store(dArot_ptr + off_j + 2, darj, mask=mask_d)
+    tl.store(dArot_ptr + off_j + 3, dark, mask=mask_d)
+    tl.store(dV_ptr + off_j + 0, dvr, mask=mask_d)
+    tl.store(dV_ptr + off_j + 1, dvi, mask=mask_d)
+    tl.store(dV_ptr + off_j + 2, dvj, mask=mask_d)
+    tl.store(dV_ptr + off_j + 3, dvk, mask=mask_d)
+
+
+class _TritonQLocalNoRotFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, b_rot, a_rot, v, tau_loc, window_size: int, beta: float):
+        bsz, h, n, dh, _ = b_rot.shape
+        h_kv = a_rot.shape[1]
+        n_rep = h // h_kv
+        bd = triton.next_power_of_2(dh)
+        scale = 1.0 / math.sqrt(4.0 * dh)
+
+        br_f = b_rot.float().contiguous()
+        ar_f = a_rot.float().contiguous()
+        v_f = v.float().contiguous()
+        tau_f = tau_loc.float().contiguous()
+
+        y_num = torch.empty_like(br_f)
+        e_sum = torch.empty((bsz, h, n), device=br_f.device, dtype=torch.float32)
+
+        _qlocal_window_norot_fwd_kernel[(bsz * h, n)](
+            br_f, ar_f, v_f, tau_f,
+            y_num, e_sum,
+            N=n, beta=float(beta), W=window_size, DH=dh, BD=bd, H=h, N_REP=n_rep,
+            SCALE=scale,
+        )
+        ctx.save_for_backward(br_f, ar_f, v_f, tau_f)
+        ctx.meta = (bsz, h, h_kv, n, dh, bd, n_rep, window_size, scale, float(beta), b_rot.dtype)
+        return y_num.to(b_rot.dtype), e_sum.to(b_rot.dtype)
+
+    @staticmethod
+    def backward(ctx, dy_num, de_sum):
+        br_f, ar_f, v_f, tau_f = ctx.saved_tensors
+        bsz, h, h_kv, n, dh, bd, n_rep, w_size, scale, beta, orig_dtype = ctx.meta
+        dy_f = dy_num.float().contiguous()
+        de_f = de_sum.float().contiguous()
+
+        dbr = torch.empty_like(br_f)
+        dtau = torch.empty_like(tau_f)
+        dar = torch.empty_like(ar_f)
+        dv = torch.empty_like(v_f)
+
+        _qlocal_window_norot_bwd_q_kernel[(bsz * h, n)](
+            br_f, ar_f, v_f, tau_f, dy_f, de_f, dbr, dtau,
+            N=n, beta=beta, W=w_size, DH=dh, BD=bd, H=h, N_REP=n_rep, SCALE=scale,
+        )
+        _qlocal_window_norot_bwd_kv_kernel[(bsz * h_kv, n)](
+            br_f, ar_f, v_f, tau_f, dy_f, de_f, dar, dv,
+            N=n, beta=beta, W=w_size, DH=dh, BD=bd, H=h, N_REP=n_rep, SCALE=scale,
+        )
+        return dbr.to(orig_dtype), dar.to(orig_dtype), dv.to(orig_dtype), dtau.to(orig_dtype), None, None
+
+
 def triton_qlocal_window(
     b: torch.Tensor,
     b_rot: torch.Tensor,
@@ -572,6 +846,9 @@ def triton_qlocal_window(
     tau_loc: torch.Tensor,
     window_size: int,
     beta: float,
+    use_rotation: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused Triton Tier-2 Local Window entry point (CUDA, dh <= 64)."""
+    if not use_rotation:
+        return _TritonQLocalNoRotFn.apply(b_rot, a_rot, v, tau_loc, window_size, beta)
     return _TritonQLocalWindowFn.apply(b, b_rot, a, a_rot, v, tau_loc, window_size, beta)

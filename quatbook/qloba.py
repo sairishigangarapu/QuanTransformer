@@ -158,6 +158,10 @@ class QLOBA(nn.Module):
         rope_base: float = 10000.0,
         out_init_scale: float = 1.0,
         beta: float = 2.0,
+        qlinear_mode: str = "auto",
+        use_local_rotation: bool = True,
+        use_dynamic_spread: bool = True,
+        use_global_book: bool = True,
     ) -> None:
         super().__init__()
         assert d_quat % n_heads == 0, "d_quat must be divisible by n_heads"
@@ -172,12 +176,15 @@ class QLOBA(nn.Module):
         self.chunk_size = chunk_size
         self.eps0 = eps0
         self.beta = beta
+        self.use_local_rotation = use_local_rotation
+        self.use_dynamic_spread = use_dynamic_spread
+        self.use_global_book = use_global_book
 
         # Quaternion projections (Grouped-Book Attention: Ask/Val use n_kv_heads)
-        self.w_bid = QLinear(d_quat, d_quat)
-        self.w_ask = QLinear(d_quat, self.d_kv)
-        self.w_val = QLinear(d_quat, self.d_kv)
-        self.w_out = QLinear(d_quat, d_quat, init_scale=out_init_scale)
+        self.w_bid = QLinear(d_quat, d_quat, mode=qlinear_mode)
+        self.w_ask = QLinear(d_quat, self.d_kv, mode=qlinear_mode)
+        self.w_val = QLinear(d_quat, self.d_kv, mode=qlinear_mode)
+        self.w_out = QLinear(d_quat, d_quat, init_scale=out_init_scale, mode=qlinear_mode)
 
         # Microstructure control heads
         in_real = 4 * d_quat
@@ -388,24 +395,37 @@ class QLOBA(nn.Module):
         tau_loc = self.tau_loc_proj(xflat).transpose(1, 2)                # (B, H, N)
 
         # Tier 1: Fused Triton Q-DeltaLOB on CUDA (dh <= 32), else exact Chunkwise WY
-        if _HAS_TRITON and xbar.is_cuda and dh <= 32:
-            y_glob_raw_f, z_prev_kv_f, S_final, Z_final = triton_qdeltalob(
-                a_hat, b_hat, v, gamma, write_b
-            )
+        if not self.use_global_book:
+            y_glob_raw = torch.zeros(bsz, h, n, dh, 4, device=xbar.device, dtype=xbar.dtype)
+            z_prev = torch.zeros(bsz, h, n, device=xbar.device, dtype=xbar.dtype)
+            S_final = torch.zeros(bsz, h_kv, dh, dh, 4, device=xbar.device, dtype=torch.float32)
+            Z_final = torch.zeros(bsz, h_kv, device=xbar.device, dtype=torch.float32)
+            s_glob = torch.zeros(bsz, h, n, device=xbar.device, dtype=xbar.dtype)
         else:
-            y_glob_raw_f, z_prev_kv_f, S_final, Z_final = self._chunkwise_wy_deltalob(
-                a_hat, b_hat, v, gamma, write_b
-            )
-        y_glob_raw = y_glob_raw_f.to(dtype=xbar.dtype)
-        z_prev = self._repeat_kv(z_prev_kv_f.to(dtype=xbar.dtype))        # (B, H, N)
+            if _HAS_TRITON and xbar.is_cuda and dh <= 32:
+                y_glob_raw_f, z_prev_kv_f, S_final, Z_final = triton_qdeltalob(
+                    a_hat, b_hat, v, gamma, write_b
+                )
+            else:
+                y_glob_raw_f, z_prev_kv_f, S_final, Z_final = self._chunkwise_wy_deltalob(
+                    a_hat, b_hat, v, gamma, write_b
+                )
+            y_glob_raw = y_glob_raw_f.to(dtype=xbar.dtype)
+            z_prev = self._repeat_kv(z_prev_kv_f.to(dtype=xbar.dtype))        # (B, H, N)
 
-        liq_depth = y_glob_raw.reshape(bsz, h, n, -1).norm(dim=-1) / math.sqrt(4.0 * dh)
-        tau_bid = (
-            tau0_bid
-            + self.kappa_bid.view(1, h, 1) * sigma2.unsqueeze(1)
-            + self.eta_bid.view(1, h, 1) * sigma2.unsqueeze(1) * torch.log1p(z_prev)
-        )
-        s_glob = self._spread_act(liq_depth * self.glob_gain.view(1, h, 1) - tau_bid)
+            liq_depth = y_glob_raw.reshape(bsz, h, n, -1).norm(dim=-1) / math.sqrt(4.0 * dh)
+            if self.use_dynamic_spread:
+                tau_bid = (
+                    tau0_bid
+                    + self.kappa_bid.view(1, h, 1) * sigma2.unsqueeze(1)
+                    + self.eta_bid.view(1, h, 1) * sigma2.unsqueeze(1) * torch.log1p(z_prev)
+                )
+            else:
+                tau_bid = torch.zeros_like(tau0_bid)
+            s_glob = self._spread_act(liq_depth * self.glob_gain.view(1, h, 1) - tau_bid)
+
+        if not self.use_dynamic_spread:
+            tau_loc = torch.zeros_like(tau_loc)
 
         # Tier 2: Local Top-of-Book Window (Fused Triton on CUDA, else O(N W dh) unfold)
         b_rot = self.rope(b, pos_offset=0)
@@ -413,7 +433,8 @@ class QLOBA(nn.Module):
 
         if _HAS_TRITON and xbar.is_cuda and dh <= 64:
             y_loc_num, e_loc_sum = triton_qlocal_window(
-                b, b_rot, a, a_rot, v, tau_loc, w_size, self.beta
+                b, b_rot, a, a_rot, v, tau_loc, w_size, self.beta,
+                use_rotation=self.use_local_rotation,
             )
             sigma_tot = self.eps0 + e_loc_sum + s_glob
             alpha_glob = s_glob / sigma_tot
@@ -432,11 +453,6 @@ class QLOBA(nn.Module):
                 .unfold(dimension=2, size=w_size, step=1)
                 .permute(0, 1, 2, 5, 3, 4)
             )
-            a_win = (
-                F.pad(a_rep, (0, 0, 0, 0, pad_len, 0))
-                .unfold(dimension=2, size=w_size, step=1)
-                .permute(0, 1, 2, 5, 3, 4)
-            )
             v_win = (
                 F.pad(v_rep, (0, 0, 0, 0, pad_len, 0))
                 .unfold(dimension=2, size=w_size, step=1)
@@ -445,14 +461,12 @@ class QLOBA(nn.Module):
 
             scale_loc = 1.0 / math.sqrt(4.0 * dh)
             loc_re = qinner(b_rot.unsqueeze(3), a_rot_win, dim=-2)[..., 0] * scale_loc
-            loc_im = qinner(b.unsqueeze(3), a_win, dim=-2)[..., 1:] * scale_loc
 
             t_idx = torch.arange(n, device=xbar.device)[:, None]
             k_idx = torch.arange(w_size, device=xbar.device)[None, :]
             valid_mask = (t_idx + k_idx) >= pad_len
 
             e_loc = self._spread_act(loc_re - tau_loc.unsqueeze(-1)) * valid_mask.view(1, 1, n, w_size)
-            u_loc = qexp_safe(loc_im)
 
             sigma_tot = self.eps0 + e_loc.sum(dim=-1) + s_glob
             alpha_loc = e_loc / sigma_tot.unsqueeze(-1)
@@ -460,9 +474,19 @@ class QLOBA(nn.Module):
             mu = self.eps0 / sigma_tot
             mu_glob = self.eps0 / (self.eps0 + s_glob)
 
-            y_loc = (
-                alpha_loc.unsqueeze(-1).unsqueeze(-1) * qrot(u_loc.unsqueeze(-2), v_win)
-            ).sum(dim=3)
+            if self.use_local_rotation:
+                a_win = (
+                    F.pad(a_rep, (0, 0, 0, 0, pad_len, 0))
+                    .unfold(dimension=2, size=w_size, step=1)
+                    .permute(0, 1, 2, 5, 3, 4)
+                )
+                loc_im = qinner(b.unsqueeze(3), a_win, dim=-2)[..., 1:] * scale_loc
+                u_loc = qexp_safe(loc_im)
+                y_loc = (
+                    alpha_loc.unsqueeze(-1).unsqueeze(-1) * qrot(u_loc.unsqueeze(-2), v_win)
+                ).sum(dim=3)
+            else:
+                y_loc = (alpha_loc.unsqueeze(-1).unsqueeze(-1) * v_win).sum(dim=3)
             y_glob = alpha_glob.unsqueeze(-1).unsqueeze(-1) * y_glob_raw
 
         y = (y_loc + y_glob).transpose(1, 2).reshape(bsz, n, d_quat, 4)
@@ -507,12 +531,17 @@ class QLOBA(nn.Module):
     def step(
         self, xbar_t: torch.Tensor, state: QLOBAState
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, QLOBAState]:
-        """Exact O(1) streaming decode step (matches chunkwise WY prefill to float32 precision)."""
+        """Exact O(1) streaming decode step (CUDA-Graph-safe when state.pos is a 0-D GPU tensor)."""
         bsz, d_quat, _ = xbar_t.shape
         h, h_kv, dh, w_size = self.n_heads, self.n_kv_heads, self.head_dim, self.window_size
         xflat = xbar_t.reshape(bsz, 4 * d_quat)
+        pos = state.pos
 
-        if state.pos == 0:
+        if isinstance(pos, torch.Tensor):
+            dx = xbar_t - state.prev_xbar
+            has_prev = (pos > 0).to(dtype=xbar_t.dtype)
+            sigma2 = ((dx * dx).sum(dim=(-2, -1)) / (4.0 * d_quat)) * has_prev
+        elif pos == 0:
             sigma2 = torch.zeros(bsz, device=xbar_t.device, dtype=xbar_t.dtype)
         else:
             dx = xbar_t - state.prev_xbar
@@ -522,8 +551,8 @@ class QLOBA(nn.Module):
         a = self.w_ask(xbar_t).view(bsz, h_kv, 1, dh, 4)
         v = self.w_val(xbar_t).view(bsz, h_kv, 1, dh, 4)
 
-        b_rot = self.rope(b, pos_offset=state.pos)
-        a_rot = self.rope(a, pos_offset=state.pos)
+        b_rot = self.rope(b, pos_offset=pos)
+        a_rot = self.rope(a, pos_offset=pos)
 
         local_a_rot = torch.cat((state.local_a_rot[:, :, 1:], a_rot), dim=2)
         local_a = torch.cat((state.local_a[:, :, 1:], a), dim=2)
@@ -540,34 +569,39 @@ class QLOBA(nn.Module):
         gamma = torch.sigmoid(self.gamma_proj(xflat))    # (B, H_kv)
         write_b = torch.sigmoid(self.write_proj(xflat))  # (B, H_kv)
         tau0_bid = self.tau_bid_proj(xflat)              # (B, H)
-        tau_loc = self.tau_loc_proj(xflat)               # (B, H)
+        tau_loc = self.tau_loc_proj(xflat) if self.use_dynamic_spread else torch.zeros_like(tau0_bid)
 
-        # Tier 1: Strictly causal read from S_{t-1} (expanded across n_rep grouped Bid heads)
-        S_rep = self._repeat_kv(state.S_state)
-        y_glob_raw = qmatvec(S_rep, b_hat.float()).to(dtype=xbar_t.dtype)
-        z_prev = self._repeat_kv(state.Z_state.to(dtype=xbar_t.dtype))
+        # Tier 1: Strictly causal read from S_{t-1}
+        if not self.use_global_book:
+            y_glob_raw = torch.zeros(bsz, h, dh, 4, device=xbar_t.device, dtype=xbar_t.dtype)
+            z_prev = torch.zeros(bsz, h, device=xbar_t.device, dtype=xbar_t.dtype)
+            s_glob = torch.zeros(bsz, h, device=xbar_t.device, dtype=xbar_t.dtype)
+        else:
+            S_rep = self._repeat_kv(state.S_state)
+            y_glob_raw = qmatvec(S_rep, b_hat.float()).to(dtype=xbar_t.dtype)
+            z_prev = self._repeat_kv(state.Z_state.to(dtype=xbar_t.dtype))
 
-        liq_depth = y_glob_raw.reshape(bsz, h, -1).norm(dim=-1) / math.sqrt(4.0 * dh)
-        tau_bid = (
-            tau0_bid
-            + self.kappa_bid.unsqueeze(0) * sigma2.unsqueeze(1)
-            + self.eta_bid.unsqueeze(0) * sigma2.unsqueeze(1) * torch.log1p(z_prev)
-        )
-        s_glob = self._spread_act(liq_depth * self.glob_gain.unsqueeze(0) - tau_bid)
+            liq_depth = y_glob_raw.reshape(bsz, h, -1).norm(dim=-1) / math.sqrt(4.0 * dh)
+            if self.use_dynamic_spread:
+                tau_bid = (
+                    tau0_bid
+                    + self.kappa_bid.unsqueeze(0) * sigma2.unsqueeze(1)
+                    + self.eta_bid.unsqueeze(0) * sigma2.unsqueeze(1) * torch.log1p(z_prev)
+                )
+            else:
+                tau_bid = torch.zeros_like(tau0_bid)
+            s_glob = self._spread_act(liq_depth * self.glob_gain.unsqueeze(0) - tau_bid)
 
         # Tier 2: Local window read
         loc_a_rot_rep = self._repeat_kv(local_a_rot)
-        loc_a_rep = self._repeat_kv(local_a)
         loc_v_rep = self._repeat_kv(local_v)
 
         scale_loc = 1.0 / math.sqrt(4.0 * dh)
         loc_re = qinner(b_rot_s.unsqueeze(2), loc_a_rot_rep, dim=-2)[..., 0] * scale_loc
-        loc_im = qinner(b_s.unsqueeze(2), loc_a_rep, dim=-2)[..., 1:] * scale_loc
 
         k_idx = torch.arange(w_size, device=xbar_t.device)
-        valid_mask = (state.pos + k_idx) >= (w_size - 1)
+        valid_mask = (pos + k_idx) >= (w_size - 1)
         e_loc = self._spread_act(loc_re - tau_loc.unsqueeze(-1)) * valid_mask.view(1, 1, w_size)
-        u_loc = qexp_safe(loc_im)
 
         # Unified Clearinghouse
         sigma_tot = self.eps0 + e_loc.sum(dim=-1) + s_glob
@@ -576,9 +610,15 @@ class QLOBA(nn.Module):
         mu_t = self.eps0 / sigma_tot
         mu_glob_t = self.eps0 / (self.eps0 + s_glob)
 
-        y_loc = (
-            alpha_loc.unsqueeze(-1).unsqueeze(-1) * qrot(u_loc.unsqueeze(-2), loc_v_rep)
-        ).sum(dim=2)
+        if self.use_local_rotation:
+            loc_a_rep = self._repeat_kv(local_a)
+            loc_im = qinner(b_s.unsqueeze(2), loc_a_rep, dim=-2)[..., 1:] * scale_loc
+            u_loc = qexp_safe(loc_im)
+            y_loc = (
+                alpha_loc.unsqueeze(-1).unsqueeze(-1) * qrot(u_loc.unsqueeze(-2), loc_v_rep)
+            ).sum(dim=2)
+        else:
+            y_loc = (alpha_loc.unsqueeze(-1).unsqueeze(-1) * loc_v_rep).sum(dim=2)
         y_glob = alpha_glob.unsqueeze(-1).unsqueeze(-1) * y_glob_raw
 
         y = (y_loc + y_glob).reshape(bsz, d_quat, 4)
@@ -601,6 +641,6 @@ class QLOBA(nn.Module):
             local_a=local_a,
             local_v=local_v,
             prev_xbar=xbar_t,
-            pos=state.pos + 1,
+            pos=pos + 1,
         )
         return out_t, mu_t, z_summary_t, new_state

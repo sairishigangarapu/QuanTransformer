@@ -4,7 +4,7 @@ from .algebra import QHRoPE, QLinear, QRMSNorm, qconj, qexp_safe, qinner, qmul, 
 from .baseline import BaselineConfig, StandardTransformerLM
 from .checkpoint import load_safetensors_bundle, save_safetensors_bundle
 from .full_qattn import FullQAttn, FullQAttnState
-from .model import QuatBookBlock, QuatBookConfig, QuatBookLM, QuatSwiGLU
+from .model import QuatBookBlock, QuatBookConfig, QuatBookCUDAGraphDecoder, QuatBookLM, QuatSwiGLU
 from .qloba import QLOBA, QLOBAState
 from .stitching import stitch_grow_width
 

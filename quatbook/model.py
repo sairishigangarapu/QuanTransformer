@@ -38,6 +38,10 @@ class QuatBookConfig:
     alpha_ce: float = 0.5                         # Anti-collapse CE floor weight
     lambda_cal: float = 0.5                       # BCE calibration loss against 1[argmax == y]
     lambda_div: float = 0.0                       # Legacy diversity weight (0 for DeltaLOB)
+    qlinear_mode: str = "auto"                    # QLinear backend: auto | howell_lafon8 | block4x4 | naive16
+    use_local_rotation: bool = True               # Ablation switch: Tier-2 isometric versor torque R_u
+    use_dynamic_spread: bool = True               # Ablation switch: Avellaneda-Stoikov dynamic spread tau_t
+    use_global_book: bool = True                  # Ablation switch: Tier-1 Q-DeltaLOB global order book
 
     def layer_window(self, layer_idx: int) -> int:
         if self.window_sizes is not None:
@@ -80,11 +84,13 @@ class QuatBookConfig:
 class QuatSwiGLU(nn.Module):
     """Quaternion SwiGLU FFN using real-only gate projection."""
 
-    def __init__(self, d_quat: int, d_ffn: int, out_init_scale: float = 1.0) -> None:
+    def __init__(
+        self, d_quat: int, d_ffn: int, out_init_scale: float = 1.0, qlinear_mode: str = "auto"
+    ) -> None:
         super().__init__()
-        self.w_gate = QLinear(d_quat, d_ffn)
-        self.w_up = QLinear(d_quat, d_ffn)
-        self.w_down = QLinear(d_ffn, d_quat, init_scale=out_init_scale)
+        self.w_gate = QLinear(d_quat, d_ffn, mode=qlinear_mode)
+        self.w_up = QLinear(d_quat, d_ffn, mode=qlinear_mode)
+        self.w_down = QLinear(d_ffn, d_quat, init_scale=out_init_scale, mode=qlinear_mode)
 
     def forward(self, xbar: torch.Tensor) -> torch.Tensor:
         g_r = self.w_gate.forward_real_only(xbar)
@@ -126,9 +132,15 @@ class QuatBookBlock(nn.Module):
                 rope_base=cfg.rope_base,
                 out_init_scale=depth_scale,
                 beta=cfg.beta,
+                qlinear_mode=cfg.qlinear_mode,
+                use_local_rotation=cfg.use_local_rotation,
+                use_dynamic_spread=cfg.use_dynamic_spread,
+                use_global_book=cfg.use_global_book,
             )
         self.norm2 = QRMSNorm(cfg.d_quat)
-        self.ffn = QuatSwiGLU(cfg.d_quat, d_ffn, out_init_scale=depth_scale)
+        self.ffn = QuatSwiGLU(
+            cfg.d_quat, d_ffn, out_init_scale=depth_scale, qlinear_mode=cfg.qlinear_mode
+        )
 
     def forward(
         self, x: torch.Tensor, return_state: bool = False
@@ -331,3 +343,81 @@ class QuatBookLM(nn.Module):
             "cal_loss": cal_loss.detach(),
             "div_loss": div_loss.detach(),
         }
+
+
+class QuatBookCUDAGraphDecoder:
+    """Zero-overhead CUDA Graph streaming decoder for O(1)-state QuatBookLM.
+
+    Because QLOBAState has strictly constant tensor shapes for any sequence
+    length N, the entire L-layer decode_step captures into ONE static CUDA
+    Graph replay per generated token (eliminating ~450 Python kernel launches).
+    """
+
+    def __init__(self, model: QuatBookLM, batch_size: int = 1) -> None:
+        assert model.cfg.full_attn_every == 0, "CUDAGraphDecoder requires pure O(1) Q-DeltaLOB layers"
+        self.model = model.eval()
+        p = next(model.parameters())
+        self.device = p.device
+        self.dtype = p.dtype
+        assert self.device.type == "cuda", "QuatBookCUDAGraphDecoder requires a CUDA model"
+
+        self.token_buf = torch.zeros((batch_size,), device=self.device, dtype=torch.long)
+        self.pos_buf = torch.zeros((), device=self.device, dtype=torch.long)
+        raw_states = model.init_states(batch_size, self.device, self.dtype)
+        self.states: List[QLOBAState] = [
+            QLOBAState(
+                S_state=st.S_state,
+                Z_state=st.Z_state,
+                local_a_rot=st.local_a_rot,
+                local_a=st.local_a,
+                local_v=st.local_v,
+                prev_xbar=st.prev_xbar,
+                pos=self.pos_buf,  # Shared 0-D GPU tensor incremented inside graph!
+            )
+            for st in raw_states
+        ]
+
+        def _run_once() -> Tuple[torch.Tensor, torch.Tensor]:
+            out = self.model.decode_step(self.token_buf, self.states)
+            for dst, src in zip(self.states, out["states"]):
+                dst.S_state.copy_(src.S_state)
+                dst.Z_state.copy_(src.Z_state)
+                dst.local_a_rot.copy_(src.local_a_rot)
+                dst.local_a.copy_(src.local_a)
+                dst.local_v.copy_(src.local_v)
+                dst.prev_xbar.copy_(src.prev_xbar)
+            self.pos_buf.add_(1)
+            return out["logits"], out["confidence"]
+
+        # Warmup on capture stream so cuBLAS/Triton allocations settle
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s), torch.no_grad():
+            for _ in range(3):
+                _run_once()
+        torch.cuda.current_stream().wait_stream(s)
+
+        # Capture entire L-layer decode step into ONE static CUDA Graph
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph), torch.no_grad():
+            self.logits_buf, self.conf_buf = _run_once()
+
+    @torch.no_grad()
+    def load_states(self, states: List[QLOBAState]) -> None:
+        """Load prefill states into static GPU buffers in < 0.1 ms."""
+        pos_val = int(states[0].pos) if not isinstance(states[0].pos, torch.Tensor) else int(states[0].pos.item())
+        self.pos_buf.fill_(pos_val)
+        for dst, src in zip(self.states, states):
+            dst.S_state.copy_(src.S_state)
+            dst.Z_state.copy_(src.Z_state)
+            dst.local_a_rot.copy_(src.local_a_rot)
+            dst.local_a.copy_(src.local_a)
+            dst.local_v.copy_(src.local_v)
+            dst.prev_xbar.copy_(src.prev_xbar)
+
+    @torch.no_grad()
+    def step(self, token_t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Execute all L layers in ONE single CUDA Graph replay."""
+        self.token_buf.copy_(token_t)
+        self.graph.replay()
+        return self.logits_buf, self.conf_buf

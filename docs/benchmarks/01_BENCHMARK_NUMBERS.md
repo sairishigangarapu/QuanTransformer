@@ -108,3 +108,86 @@ Continuous stitching trace (`bench_stitching.py`, `160.1s` total):
 | Mean Verifiable Reward | `-0.5371` | **`-0.1209`** | `-0.1738` |
 | Final KL Drift from SFT | `0.000` | `1.695` | **`0.694`** |
 | Clip Fraction Trajectory | — | — | `10.7% -> 12.2% -> 3.6% -> 2.9%` |
+
+---
+
+## 8. Lossless Howell-Lafon `QLinear` & Fused Triton Kernel (`quatbook/triton_qlinear.py`)
+
+NVIDIA GeForce RTX 4060 Laptop GPU, `bf16`, `B*N = 2048`. Permanent weight storage is strictly `4 * D_out * D_in` across all modes (no persistent 8x or 16x weight expansion). Exact rank-8 bilinear factorization (`fp64` tensor error `1.44e-15`) reduces real matrix multiplications from `16` (`4n`) to `8` (`2n`).
+
+### 8.1 Forward Latency (`bf16`, `B*N = 2048`)
+
+| `d_quat` | Permanent Weight RAM | `naive16` | `block4x4` | `PyT HL-8` (`2n`) | **Fused `Triton HL-8`** | `Triton` vs `naive16` | `HL-8` Rel Err (`fp32`) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `64` | `32.0 KB` | `0.327 ms` | `0.090 ms` | `0.107 ms` | **`0.057 ms`** | **`5.72x`** | `1.01e-06` |
+| `128` | `128.0 KB` | `0.635 ms` | `0.168 ms` | `0.168 ms` | **`0.091 ms`** | **`6.95x`** | `1.17e-06` |
+| `256` | `512.0 KB` | `0.620 ms` | `0.282 ms` | `0.371 ms` | `0.307 ms` | **`2.02x`** | `2.39e-06` |
+| `512` | `2048.0 KB` | `1.219 ms` | **`0.834 ms`** | `0.971 ms` | `1.172 ms` | `1.04x` | `3.38e-06` |
+| `1024` | `8192.0 KB` | `5.347 ms` | `3.581 ms` | **`3.028 ms`** | `4.578 ms` | `1.17x` | `4.60e-06` |
+
+### 8.2 Forward + Backward Latency & Peak Temporary Extra VRAM (`bf16`, `B*N = 2048`)
+
+| `d_quat` | `naive16` | `block4x4` | `PyT HL-8` | **Fused `Triton HL-8`** |
+| :---: | :---: | :---: | :---: | :---: |
+| `128` | `1.72 ms` / `2.0 MB` | `0.63 ms` / `4.9 MB` | `0.50 ms` / `14.4 MB` | **`0.64 ms` / `0.0 MB`** |
+| `256` | `2.17 ms` / `4.0 MB` | `1.22 ms` / `11.5 MB` | `1.83 ms` / `29.5 MB` | **`0.80 ms` / `0.0 MB`** |
+| `512` | `3.82 ms` / `8.0 MB` | `2.25 ms` / `30.0 MB` | `2.46 ms` / `62.0 MB` | `2.87 ms` / **`0.0 MB`** |
+| `1024` | `14.72 ms` / `16.0 MB` | `9.13 ms` / `88.0 MB` | `9.68 ms` / `136.0 MB` | `11.29 ms` / **`0.0 MB`** |
+
+---
+
+## 9. Multi-Dataset Controlled Ablation Study (`benchmarks/bench_ablation_multidata.py`)
+
+`200` steps, `batch_size=16`, `seq_len=256` (`819.2k` tokens/run), `lr=6e-4`, `bf16` AMP, seed `42`. All QuatBook variants share `d_quat=64`, `L=6`, `H=4`, `H_kv=2` (`1.06M` backbone params). `Standard-TF` uses `d_model=256`, `L=3`, `H=4`, tied embeddings with `std=0.02` init (`2.26M` backbone params — `2.13x` larger backbone than QuatBook in this sweep).
+
+### 9.1 WikiText-2 (Encyclopedic Prose, BPE-8k, `2.68M` train tokens)
+
+| Variant | Backbone Params | Val PPL | Top-1 Acc | Risk AUROC | ECE | Sel@0.5 (Cov) | `tok/s` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Standard-TF` (2.13x bb) | `2.26M` | `286.40` | `20.99%` | `0.8445` | `0.0243` | `95.9% (10.1%)` | `273,201` |
+| `QuatBook-Full (auto)` | `1.06M` | `699.55` | `18.82%` | `0.8549` | `0.0642` | **`99.2% (9.2%)`** | `21,346` |
+| `QuatBook-HL8 (2n)` | `1.06M` | **`699.55`** | **`18.82%`** | **`0.8549`** | **`0.0642`** | **`99.2% (9.2%)`** | `22,091` |
+| `w/o Global Book (T1)` | `1.06M` | `699.05` | `18.89%` | `0.8562` | `0.0652` | `99.2% (9.2%)` | `23,798` |
+| `w/o Versor Rot (T2)` | `1.06M` | `690.23` | `18.90%` | `0.8559` | `0.0642` | `98.2% (9.8%)` | `8,742` |
+| `w/o Dyn Spread (tau)` | `1.06M` | `699.33` | `18.87%` | `0.8535` | `0.0656` | `99.1% (9.3%)` | `21,600` |
+| `w/o Risk Calibration` | `1.06M` | `678.47` | `19.33%` | `0.2848` | `0.2840` | `18.7% (3.1%)` | `21,244` |
+
+### 9.2 Python-Stdlib (158 Python 3.12 Modules, BPE-4k, `1.18M` train tokens)
+
+| Variant | Backbone Params | Val PPL | Top-1 Acc | Risk AUROC | ECE | Sel@0.5 (Cov) | `tok/s` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Standard-TF` (2.13x bb) | `2.26M` | `271.41` | `14.96%` | `0.7831` | `0.0249` | `76.8% (1.5%)` | `369,483` |
+| `QuatBook-Full (auto)` | `1.06M` | `627.14` | `12.06%` | **`0.8228`** | `0.0452` | **`91.2% (1.7%)`** | `22,083` |
+| `QuatBook-HL8 (2n)` | `1.06M` | **`627.14`** | **`12.06%`** | **`0.8228`** | **`0.0452`** | **`91.2% (1.7%)`** | `21,942` |
+| `w/o Global Book (T1)` | `1.06M` | `641.37` | `11.91%` | `0.8158` | `0.0453` | `91.1% (1.5%)` | `23,671` |
+| `w/o Versor Rot (T2)` | `1.06M` | `626.78` | `12.16%` | `0.8119` | `0.0494` | `91.1% (1.5%)` | `8,894` |
+| `w/o Dyn Spread (tau)` | `1.06M` | `623.59` | `12.36%` | `0.8188` | `0.0465` | `90.6% (1.6%)` | `21,402` |
+| `w/o Risk Calibration` | `1.06M` | `584.10` | `15.01%` | `0.5591` | `0.3715` | `15.2% (91.0%)` | `21,508` |
+
+### 9.3 TinyShakespeare (Theatrical Dialogue, BPE-4k, `310k` train tokens)
+
+| Variant | Backbone Params | Val PPL | Top-1 Acc | Risk AUROC | ECE | Sel@0.5 (Cov) | `tok/s` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Standard-TF` (2.13x bb) | `2.26M` | `161.67` | `20.68%` | `0.8832` | `0.0170` | `84.0% (14.6%)` | `347,565` |
+| `QuatBook-Full (auto)` | `1.06M` | `353.89` | `19.95%` | `0.8793` | `0.0529` | `85.7% (13.0%)` | `21,580` |
+| `QuatBook-HL8 (2n)` | `1.06M` | **`353.89`** | **`19.95%`** | **`0.8793`** | **`0.0529`** | `85.7% (13.0%)` | `21,595` |
+| `w/o Global Book (T1)` | `1.06M` | `356.11` | `20.00%` | `0.8745` | `0.0531` | `85.7% (13.3%)` | `23,337` |
+| `w/o Versor Rot (T2)` | `1.06M` | `344.88` | `20.05%` | `0.8721` | `0.0503` | `84.5% (13.9%)` | `8,904` |
+| `w/o Dyn Spread (tau)` | `1.06M` | `355.70` | `19.75%` | `0.8812` | `0.0525` | `86.0% (12.8%)` | `22,008` |
+| `w/o Risk Calibration` | `1.06M` | `333.27` | `20.00%` | `0.3288` | `0.3769` | `20.0% (100.0%)` | `22,081` |
+
+---
+
+## 10. Head-to-Head Local Systems Benchmark: `QuatBook-388M` vs `SmolLM2-360M-Instruct` (`benchmarks/bench_vs_local_smollm2.py`)
+
+NVIDIA GeForce RTX 4060 Laptop GPU, `bf16`, `B = 1`, offline local weights (no quantization). Compares HuggingFace `SmolLM2-360M-Instruct` (`361.82M` params, `d_model=960`, SDPA) against `QuatBook-388M` (`388.20M` params, `d_quat=896`, `d_real=3,584`, `Q-DeltaLOB` + zero-copy `X-left` / Howell-Lafon `QLinear` + `QuatBookCUDAGraphDecoder`).
+
+| Metric | `SmolLM2-360M-Instruct` (`361.8M`) | `QuatBook-388M` (`naive16` before) | `QuatBook-388M` (`auto` exact + CUDAGraph) | `QuatBook-388M` (`auto` + fast-T2 + CUDAGraph) |
+| :--- | :---: | :---: | :---: | :---: |
+| Streaming Decode (`64 tok @ N=1024`) | `88.1 tok/s` (`11.35 ms`) | `15.1 tok/s` (`66.32 ms`) | **`90.1 tok/s` (`11.09 ms`)** | **`108.1 tok/s` (`9.25 ms`, `+22.7%` vs SmolLM2)** |
+| Prefill `N = 256` | `14.83 ms` (`17,259 tok/s`) | `122.76 ms` (`2,085 tok/s`) | `72.42 ms` (`3,535 tok/s`) | `57.87 ms` (`4,424 tok/s`) |
+| Prefill `N = 1024` | `41.58 ms` (`24,628 tok/s`) | `382.67 ms` (`2,676 tok/s`) | `291.32 ms` (`3,515 tok/s`) | `223.37 ms` (`4,584 tok/s`) |
+| Prefill `N = 4096` | `203.60 ms` (`20,118 tok/s`) | `1,547.57 ms` (`2,647 tok/s`) | `1,154.90 ms` (`3,547 tok/s`) | `872.62 ms` (`4,694 tok/s`, `+77%` vs naive16) |
+| Peak Prefill VRAM (`N = 4096`) | `1,810.7 MB` | `1,367.1 MB` | **`1,397.5 MB` (`413 MB` less)** | **`1,408.1 MB` (`403 MB` less)** |
+| KV Cache / State (`N = 4096`) | `160.00 MB` ($O(N)$) | **`2.48 MB`** ($O(1)$) | **`2.48 MB` (`64.5x` smaller)** | **`2.48 MB` (`64.5x` smaller)** |
+| Projected KV / State (`N = 32,768`) | `1,280.00 MB` | **`2.48 MB`** | **`2.48 MB` (`516x` smaller)** | **`2.48 MB` (`516x` smaller)** |

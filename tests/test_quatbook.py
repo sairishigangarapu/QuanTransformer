@@ -143,8 +143,34 @@ def test_theorem1_zero_evidence_null() -> None:
     print("[PASS] Theorem 1 (Zero-Evidence Null Output): y_t == 0.0, mu_t == 1.0")
 
 
+def test_qlinear_howell_lafon_lossless() -> None:
+    torch.manual_seed(7)
+    dev = get_device()
+    x_ref = torch.randn(2, 16, 32, 4, device=dev, dtype=torch.float32, requires_grad=True)
+    layer_ref = QLinear(32, 48, bias=True, mode="naive16").to(dev)
+    y_ref = layer_ref(x_ref)
+    loss_ref = (y_ref * y_ref).sum()
+    loss_ref.backward()
+
+    for mode in ("xleft", "block4x4", "howell_lafon8", "triton_hl8", "auto"):
+        x_m = x_ref.detach().clone().requires_grad_(True)
+        layer_m = QLinear(32, 48, bias=True, mode=mode).to(dev)
+        assert list(layer_m.state_dict().keys()) == ["weight", "bias"], "No extra state_dict weights allowed"
+        layer_m.load_state_dict(layer_ref.state_dict())
+        y_m = layer_m(x_m)
+        (y_m * y_m).sum().backward()
+        fwd_err = (y_m - y_ref).abs().max().item()
+        gx_err = (x_m.grad - x_ref.grad).abs().max().item()
+        gw_err = (layer_m.weight.grad - layer_ref.weight.grad).abs().max().item()
+        assert fwd_err < 1e-4, f"{mode} fwd_err={fwd_err}"
+        assert gx_err < 5e-4, f"{mode} gx_err={gx_err}"
+        assert gw_err < 5e-4, f"{mode} gw_err={gw_err}"
+    print(f"[PASS] QLinear lossless modes (block4x4 / howell_lafon8 / triton_hl8 / auto): fwd_err={fwd_err:.2e}, gw_err={gw_err:.2e}")
+
+
 if __name__ == "__main__":
     test_qlinear_param_efficiency()
+    test_qlinear_howell_lafon_lossless()
     test_prefill_vs_streaming_decode_equivalence()
     test_strict_causality()
     test_full_gradient_flow()

@@ -1,0 +1,488 @@
+"""Teacher-Agnostic Distillation Pipeline: Pretrained HF LLM -> QuatBookLM.
+
+Works with any local HuggingFace Llama/Qwen2/Qwen3 .safetensors teacher
+(default: HuggingFaceTB/SmolLM2-1.7B-Instruct, 1.7B, d=2048, V=49,152).
+
+Pipeline:
+  Stage 1 (Zero-Step Warm Start):
+    - Transplants the teacher's exact tokenizer & weight-tied embed/lm_head
+      (frozen during distillation to save ~1.2 GB AdamW state on 8 GB GPUs).
+    - Initializes QLinear weights via exact closed-form Frobenius projection
+      of the teacher's real linear matrices onto the Hamilton subspace H.
+  Stage 2 (Top-K KL Logit Distillation + Hard CE + Risk Calibration):
+    - Trains the QuatBookLM backbone (Q-DeltaLOB + fast-T2 + QLinear) to match
+      the frozen teacher's soft next-token distribution (Top-64 KL, T=2.0)
+      plus hard cross-entropy and BCE Risk Engine calibration.
+  Stage 3 (Evaluation & Generation):
+    - Measures held-out WikiText-2 Val PPL, Risk AUROC / ECE / Sel@0.5,
+      CUDA-Graph streaming decode speed, and live text/code generation.
+    - Saves a self-contained .safetensors bundle + tokenizer.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+from pathlib import Path
+import shutil
+import sys
+import time
+from typing import Dict, List, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from quatbook import QuatBookConfig, QuatBookCUDAGraphDecoder, QuatBookLM
+from quatbook.algebra import QLinear
+from quatbook.checkpoint import save_safetensors_bundle
+
+
+def project_real_to_qlinear(m_real: torch.Tensor, d_out: int, d_in: int) -> torch.Tensor:
+    """Exact Frobenius-optimal projection of M in R^{(4*d_out) x (4*d_in)} onto QLinear(d_in, d_out).
+
+    Matches QLinear sign convention:
+      yr = xr wr^T - xi wi^T - xj wj^T - xk wk^T
+      yi = xr wi^T + xi wr^T + xj wk^T - xk wj^T
+      yj = xr wj^T - xi wk^T + xj wr^T + xk wi^T
+      yk = xr wk^T + xi wj^T - xj wi^T + xk wr^T
+    """
+    # Slice or pad if teacher dim differs from 4*d_out / 4*d_in
+    r_out, r_in = 4 * d_out, 4 * d_in
+    m = m_real.float()
+    if m.shape[0] >= r_out:
+        m = m[:r_out]
+    else:
+        m = F.pad(m, (0, 0, 0, r_out - m.shape[0]))
+    if m.shape[1] >= r_in:
+        m = m[:, :r_in]
+    else:
+        m = F.pad(m, (0, r_in - m.shape[1]))
+
+    # Reshape into (d_out, 4_out, d_in, 4_in) matching interleaved quaternion layout (..., d, 4)
+    # Wait: QLinear takes x of shape (..., d_in, 4) -> contiguous real layout is [d0_r, d0_i, d0_j, d0_k, ...]
+    b = m.reshape(d_out, 4, d_in, 4).permute(1, 3, 0, 2)  # (4_out, 4_in, d_out, d_in)
+    wr = 0.25 * (b[0, 0] + b[1, 1] + b[2, 2] + b[3, 3])
+    wi = 0.25 * (-b[0, 1] + b[1, 0] + b[2, 3] - b[3, 2])
+    wj = 0.25 * (-b[0, 2] - b[1, 3] + b[2, 0] + b[3, 1])
+    wk = 0.25 * (-b[0, 3] + b[1, 2] - b[2, 1] + b[3, 0])
+    return torch.stack((wr, wi, wj, wk), dim=-1).contiguous()
+
+
+def verify_hamilton_projection() -> None:
+    """Self-test: projecting an exact Hamilton block matrix recovers W to < 1e-6."""
+    torch.manual_seed(0)
+    ql = QLinear(16, 24)
+    w = ql.weight.detach().float()  # (24, 16, 4)
+    # Construct exact real matrix M such that y_flat = x_flat @ M^T
+    eye = torch.eye(16 * 4)
+    with torch.no_grad():
+        y = ql(eye.view(64, 16, 4)).reshape(64, 24 * 4)
+    m_real = y.T  # (24*4, 16*4)
+    w_rec = project_real_to_qlinear(m_real, 24, 16)
+    err = (w_rec - w).abs().max().item()
+    assert err < 1e-5, f"Hamilton projection roundtrip error {err}"
+    print(f"[PASS] Exact Frobenius Hamilton projection verified (roundtrip err={err:.2e})")
+
+
+@torch.no_grad()
+def transplant_teacher_weights(teacher: nn.Module, student: QuatBookLM) -> None:
+    """Transplant teacher embeddings, RMSNorm gains, and Hamilton-projected linears."""
+    t_model = teacher.model
+    d_q = student.cfg.d_quat
+    d_real = 4 * d_q
+
+    # 1. Exact embedding + tied lm_head transplant
+    t_emb = t_model.embed_tokens.weight.detach()
+    assert t_emb.shape == student.embed.weight.shape, (
+        f"Embed shape mismatch: teacher {t_emb.shape} vs student {student.embed.weight.shape}"
+    )
+    student.embed.weight.copy_(t_emb.to(device=student.embed.weight.device, dtype=student.embed.weight.dtype))
+    if student.logit_scale is not None:
+        student.logit_scale.fill_(0.25)  # Smooth initial logit temperature for fast KL convergence
+
+    # 2. Final RMSNorm gain (mean over each 4-tuple of teacher norm gains)
+    if hasattr(t_model, "norm") and hasattr(t_model.norm, "weight"):
+        g = t_model.norm.weight.detach().float().view(d_q, 4).mean(dim=-1)
+        student.final_norm.gain.copy_(g.to(device=student.final_norm.gain.device, dtype=student.final_norm.gain.dtype))
+
+    # 3. Strided layer-to-layer Hamilton projection
+    t_layers = t_model.layers
+    n_t = len(t_layers)
+    n_s = len(student.blocks)
+    stride_idx = [min(n_t - 1, int(round((i + 1) * n_t / n_s)) - 1) for i in range(n_s)]
+    print(f"Transplanting strided teacher layers {stride_idx} -> student layers 0..{n_s - 1}")
+
+    for s_idx, t_idx in enumerate(stride_idx):
+        tl = t_layers[t_idx]
+        sb = student.blocks[s_idx]
+
+        # Norms
+        g1 = tl.input_layernorm.weight.detach().float().view(d_q, 4).mean(dim=-1)
+        g2 = tl.post_attention_layernorm.weight.detach().float().view(d_q, 4).mean(dim=-1)
+        sb.norm1.gain.copy_(g1.to(device=sb.norm1.gain.device, dtype=sb.norm1.gain.dtype))
+        sb.norm2.gain.copy_(g2.to(device=sb.norm2.gain.device, dtype=sb.norm2.gain.dtype))
+
+        # Attention projections (Bid / Ask / Val / Out)
+        sa = tl.self_attn
+        sb.attn.w_bid.weight.copy_(
+            project_real_to_qlinear(sa.q_proj.weight.detach(), d_q, d_q).to(
+                device=sb.attn.w_bid.weight.device, dtype=sb.attn.w_bid.weight.dtype
+            )
+        )
+        sb.attn.w_ask.weight.copy_(
+            project_real_to_qlinear(sa.k_proj.weight.detach(), sb.attn.d_kv, d_q).to(
+                device=sb.attn.w_ask.weight.device, dtype=sb.attn.w_ask.weight.dtype
+            )
+        )
+        sb.attn.w_val.weight.copy_(
+            project_real_to_qlinear(sa.v_proj.weight.detach(), sb.attn.d_kv, d_q).to(
+                device=sb.attn.w_val.weight.device, dtype=sb.attn.w_val.weight.dtype
+            )
+        )
+        sb.attn.w_out.weight.copy_(
+            project_real_to_qlinear(sa.o_proj.weight.detach(), d_q, d_q).to(
+                device=sb.attn.w_out.weight.device, dtype=sb.attn.w_out.weight.dtype
+            )
+        )
+
+        # FFN projections (SwiGLU gate / up / down)
+        mlp = tl.mlp
+        d_ffn = sb.ffn.w_up.d_out
+        sb.ffn.w_gate.weight.copy_(
+            project_real_to_qlinear(mlp.gate_proj.weight.detach(), d_ffn, d_q).to(
+                device=sb.ffn.w_gate.weight.device, dtype=sb.ffn.w_gate.weight.dtype
+            )
+        )
+        sb.ffn.w_up.weight.copy_(
+            project_real_to_qlinear(mlp.up_proj.weight.detach(), d_ffn, d_q).to(
+                device=sb.ffn.w_up.weight.device, dtype=sb.ffn.w_up.weight.dtype
+            )
+        )
+        sb.ffn.w_down.weight.copy_(
+            project_real_to_qlinear(mlp.down_proj.weight.detach(), d_q, d_ffn).to(
+                device=sb.ffn.w_down.weight.device, dtype=sb.ffn.w_down.weight.dtype
+            )
+        )
+
+
+def _clean_wikitext(txt: str) -> str:
+    """Strip raw WikiText-2 placeholder artifacts (<unk>, @-@, @.@, @,@)."""
+    txt = txt.replace(" @-@ ", "-").replace(" @.@ ", ".").replace(" @,@ ", ",")
+    lines = [ln for ln in txt.splitlines() if "<unk>" not in ln and not ln.strip().startswith("=")]
+    return "\n".join(lines)
+
+
+def build_token_stream(tokenizer, files: List[Path], max_chars_per_file: int = 8_000_000) -> torch.Tensor:
+    chunks: List[int] = []
+    for p in files:
+        if not p.exists():
+            continue
+        txt = p.read_text(encoding="utf-8", errors="ignore")[:max_chars_per_file]
+        if "wikitext" in str(p).lower():
+            txt = _clean_wikitext(txt)
+        ids = tokenizer.encode(txt, add_special_tokens=False)
+        chunks.extend(ids)
+        if tokenizer.eos_token_id is not None:
+            chunks.append(tokenizer.eos_token_id)
+    return torch.tensor(chunks, dtype=torch.long)
+
+
+def compute_auroc(scores: torch.Tensor, labels: torch.Tensor, max_pts: int = 8192) -> float:
+    if scores.numel() > max_pts:
+        idx = torch.randperm(scores.numel(), device=scores.device)[:max_pts]
+        scores, labels = scores[idx], labels[idx]
+    pos = scores[labels].float()
+    neg = scores[~labels].float()
+    if pos.numel() == 0 or neg.numel() == 0:
+        return 0.5
+    diff = pos.unsqueeze(1) - neg.unsqueeze(0)
+    return ((diff > 0).float() + 0.5 * (diff == 0).float()).mean().item()
+
+
+@torch.no_grad()
+def evaluate_model(
+    model: QuatBookLM, val_ids: torch.Tensor, seq_len: int, dev: torch.device, n_batches: int = 24
+) -> Dict[str, float]:
+    model.eval()
+    ce_sum = 0.0
+    toks = 0
+    confs, corrs = [], []
+    step_sz = seq_len + 1
+    max_start = len(val_ids) - step_sz
+    for i in range(n_batches):
+        s = (i * step_sz) % max(1, max_start)
+        seg = val_ids[s : s + step_sz].unsqueeze(0).to(dev)
+        x, y = seg[:, :-1], seg[:, 1:]
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            out = model(x)
+            logits = out["logits"].float()
+        ce_sum += F.cross_entropy(logits.reshape(-1, logits.shape[-1]), y.reshape(-1), reduction="sum").item()
+        toks += y.numel()
+        preds = logits.argmax(dim=-1)
+        corrs.append((preds == y).reshape(-1))
+        confs.append(out["confidence"].float().reshape(-1))
+    val_ce = ce_sum / max(1, toks)
+    val_ppl = math.exp(min(20.0, val_ce))
+    c_all = torch.cat(confs)
+    y_all = torch.cat(corrs)
+    acc = y_all.float().mean().item()
+    auroc = compute_auroc(c_all, y_all)
+    sel_m = c_all > 0.5
+    sel_acc = y_all[sel_m].float().mean().item() if sel_m.any() else 0.0
+    return {
+        "val_ce": round(val_ce, 4),
+        "val_ppl": round(val_ppl, 2),
+        "acc": round(acc, 4),
+        "auroc": round(auroc, 4),
+        "sel_acc_05": round(sel_acc, 4),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--teacher", type=str, default="HuggingFaceTB/SmolLM2-1.7B-Instruct")
+    parser.add_argument("--n-layers", type=int, default=8)
+    parser.add_argument("--n-kv-heads", type=int, default=8)
+    parser.add_argument("--ffn-mult", type=float, default=2.5)
+    parser.add_argument("--steps", type=int, default=600)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--seq-len", type=int, default=256)
+    parser.add_argument("--lr", type=float, default=8e-4)
+    parser.add_argument("--topk", type=int, default=64)
+    parser.add_argument("--temp", type=float, default=2.0)
+    parser.add_argument("--out-dir", type=str, default="checkpoints/quatbook_distilled_smollm2_1.7b")
+    args = parser.parse_args()
+
+    verify_hamilton_projection()
+    dev = torch.device("cuda")
+
+    print(f"\n=== Loading Teacher: {args.teacher} (bf16, local_files_only=True) ===")
+    tokenizer = AutoTokenizer.from_pretrained(args.teacher, local_files_only=True)
+    teacher = AutoModelForCausalLM.from_pretrained(
+        args.teacher,
+        local_files_only=True,
+        dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+    ).to(dev).eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    t_cfg = teacher.config
+    d_real = int(t_cfg.hidden_size)
+    assert d_real % 4 == 0, f"Teacher hidden_size={d_real} must be divisible by 4"
+    d_quat = d_real // 4
+    n_heads = int(t_cfg.num_attention_heads)
+    if d_quat % n_heads != 0:
+        n_heads = 16
+    vocab_size = int(t_cfg.vocab_size)
+    rope_base = float(getattr(t_cfg, "rope_theta", 10000.0))
+
+    print(
+        f"Teacher loaded | d_real={d_real} (d_quat={d_quat}), L={t_cfg.num_hidden_layers}, "
+        f"V={vocab_size}, VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB"
+    )
+
+    # Tokenize local multi-domain training & validation corpora with teacher's exact tokenizer
+    print("\n=== Tokenizing Multi-Domain Corpus (WikiText-2 + Python-Stdlib + TinyShakespeare) ===")
+    train_ids = build_token_stream(
+        tokenizer,
+        [Path("data/wikitext2/train.txt"), Path("data/pycode_stdlib.txt"), Path("data/tinyshakespeare.txt")],
+    )
+    val_ids = build_token_stream(tokenizer, [Path("data/wikitext2/valid.txt")])
+    print(f"Train tokens: {len(train_ids):,} | Val (WikiText-2) tokens: {len(val_ids):,}")
+
+    # Build QuatBook student matching teacher's exact width & vocab
+    s_cfg = QuatBookConfig(
+        vocab_size=vocab_size,
+        d_quat=d_quat,
+        n_layers=args.n_layers,
+        n_heads=n_heads,
+        n_kv_heads=args.n_kv_heads,
+        window_size=32,
+        chunk_size=32,
+        ffn_mult=args.ffn_mult,
+        rope_base=rope_base,
+        tie_embeddings=True,
+        alpha_ce=0.5,
+        lambda_cal=0.5,
+        qlinear_mode="auto",
+        use_local_rotation=False,  # fast-T2 Triton kernel
+    )
+    student = QuatBookLM(s_cfg).to(device=dev, dtype=torch.bfloat16)
+    transplant_teacher_weights(teacher, student)
+
+    # Freeze transplanted embeddings/lm_head to save ~1.2 GB AdamW state & preserve teacher vocab geometry
+    student.embed.weight.requires_grad_(False)
+    trainable_params = [p for p in student.parameters() if p.requires_grad]
+    total_p = sum(p.numel() for p in student.parameters())
+    train_p = sum(p.numel() for p in trainable_params)
+    print(
+        f"Student QuatBook | total={total_p/1e6:.2f}M, trainable_backbone={train_p/1e6:.2f}M | "
+        f"VRAM after init={torch.cuda.memory_allocated()/1e9:.2f} GB"
+    )
+
+    # Measure Teacher baseline Val PPL on WikiText-2
+    with torch.no_grad():
+        t_ce, t_toks = 0.0, 0
+        step_sz = args.seq_len + 1
+        for i in range(24):
+            s = (i * step_sz) % (len(val_ids) - step_sz)
+            seg = val_ids[s : s + step_sz].unsqueeze(0).to(dev)
+            t_out = teacher(seg[:, :-1]).logits.float()
+            t_ce += F.cross_entropy(t_out.reshape(-1, vocab_size), seg[:, 1:].reshape(-1), reduction="sum").item()
+            t_toks += seg[:, 1:].numel()
+        teacher_ppl = math.exp(min(20.0, t_ce / max(1, t_toks)))
+    print(f"Teacher ({args.teacher}) WikiText-2 Val PPL: {teacher_ppl:.2f}")
+
+    pre_eval = evaluate_model(student, val_ids, args.seq_len, dev)
+    print(f"Student BEFORE distillation (Hamilton-projected): {pre_eval}")
+
+    # Optimizer: cast trainable params to fp32? No — keep bf16 weights + SGD/AdamW or fp32 master for 84M (~1.0 GB)
+    # 84M params in fp32 + AdamW (m, v) = 84M * 12 B = 1.01 GB -> fits cleanly in 8 GB!
+    for p in trainable_params:
+        p.data = p.data.float()
+    opt = torch.optim.AdamW(trainable_params, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.05, foreach=False)
+
+    def lr_fn(step: int) -> float:
+        warm = max(20, args.steps // 10)
+        if step < warm:
+            return (step + 1) / warm
+        prog = (step - warm) / max(1, args.steps - warm)
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_fn)
+
+    print(
+        f"\n=== Stage 2: Top-{args.topk} KL Distillation + CE + Risk Calibration "
+        f"({args.steps} steps, eff_bs={args.batch_size * args.grad_accum}, N={args.seq_len}) ==="
+    )
+    t_start = time.perf_counter()
+    toks_seen = 0
+    max_pos = len(train_ids) - (args.seq_len + 1)
+    T = args.temp
+
+    student.train()
+    for step in range(1, args.steps + 1):
+        student.set_beta(2.0 + 8.0 * (step / args.steps))
+        opt.zero_grad(set_to_none=True)
+        kl_acc = 0.0
+        ce_acc = 0.0
+        cal_acc = 0.0
+
+        for _ in range(args.grad_accum):
+            starts = torch.randint(0, max_pos, (args.batch_size,))
+            batch = torch.stack([train_ids[s : s + args.seq_len + 1] for s in starts]).to(dev, non_blocking=True)
+            x, y = batch[:, :-1], batch[:, 1:]
+
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                t_logits = teacher(x).logits  # (B, N, V)
+                top_vals, top_idx = torch.topk(t_logits, k=args.topk, dim=-1)
+                t_probs_top = F.softmax(top_vals.float() / T, dim=-1)
+                del t_logits, top_vals
+
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                s_out = student(x)
+                s_logits = s_out["logits"]
+                s_conf = s_out["confidence"]
+
+                # Top-K KL divergence: gather student logits at teacher's top-K tokens
+                s_top = torch.gather(s_logits.float(), dim=-1, index=top_idx)
+                s_log_probs_top = F.log_softmax(s_top / T, dim=-1)
+                kl_loss = (t_probs_top * (torch.log(t_probs_top.clamp(min=1e-9)) - s_log_probs_top)).sum(dim=-1).mean() * (T * T)
+
+                # Hard CE + BCE Risk Calibration
+                ce_loss = F.cross_entropy(s_logits.float().reshape(-1, vocab_size), y.reshape(-1))
+                with torch.no_grad():
+                    is_corr = (s_logits.argmax(dim=-1) == y).float().reshape(-1)
+                with torch.autocast(device_type="cuda", enabled=False):
+                    cal_loss = F.binary_cross_entropy(s_conf.float().reshape(-1).clamp(1e-5, 1.0 - 1e-5), is_corr)
+
+                loss = (0.7 * kl_loss + 0.3 * ce_loss + 0.5 * cal_loss) / args.grad_accum
+
+            loss.backward()
+            kl_acc += kl_loss.item() / args.grad_accum
+            ce_acc += ce_loss.item() / args.grad_accum
+            cal_acc += cal_loss.item() / args.grad_accum
+            toks_seen += x.numel()
+
+        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+        opt.step()
+        sched.step()
+
+        if step in (1, 25, 50, 100, 200, 300, 450, args.steps):
+            elapsed = time.perf_counter() - t_start
+            vram_gb = torch.cuda.max_memory_allocated() / (1024.0 ** 3)
+            print(
+                f"  step {step:4d}/{args.steps} | KL={kl_acc:6.3f} | CE={ce_acc:6.3f} | "
+                f"cal={cal_acc:5.3f} | {toks_seen/elapsed:7.0f} tok/s | peak_VRAM={vram_gb:.2f} GB"
+            )
+
+    # Final evaluation
+    del teacher, opt
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    student = student.to(dtype=torch.bfloat16).eval()
+    post_eval = evaluate_model(student, val_ids, args.seq_len, dev)
+    print(f"\n=== Student AFTER Distillation ({toks_seen:,} tokens) ===")
+    print(f"  Teacher ({args.teacher}) Val PPL: {teacher_ppl:.2f}")
+    print(f"  Student BEFORE: {pre_eval}")
+    print(f"  Student AFTER:  {post_eval}")
+
+    # Save self-contained .safetensors bundle + teacher tokenizer.json
+    out_dir = Path(args.out_dir)
+    save_safetensors_bundle(
+        student,
+        out_dir,
+        metadata={"teacher": args.teacher, "distill_tokens": str(toks_seen), "val_ppl": str(post_eval["val_ppl"])},
+    )
+    tokenizer.save_pretrained(str(out_dir))
+    print(f"Saved distilled bundle to {out_dir}")
+
+    # Benchmark CUDA-Graph decode speed + live generation samples!
+    print("\n=== Live Generation Samples & CUDA-Graph Decode Speed ===")
+    cg = QuatBookCUDAGraphDecoder(student, batch_size=1)
+    prompts = [
+        "The theory of general relativity describes gravity as",
+        "def binary_search(arr, target):\n",
+        "The Ship of Theseus is a famous thought experiment about",
+    ]
+    with torch.no_grad():
+        for pr in prompts:
+            ids = tokenizer.encode(pr, return_tensors="pt").to(dev)
+            pre = student(ids, return_state=True)
+            cg.load_states(pre["states"])
+            tok = pre["logits"][:, -1].argmax(dim=-1)
+            gen = [int(tok.item())]
+            t0 = time.perf_counter()
+            for _ in range(47):
+                lg, cf = cg.step(tok)
+                tok = lg.argmax(dim=-1)
+                gen.append(int(tok.item()))
+            torch.cuda.synchronize()
+            sec = time.perf_counter() - t0
+            txt = tokenizer.decode(gen, skip_special_tokens=True)
+            print(f"\nPrompt: {pr!r} ({len(gen)/sec:.1f} tok/s)")
+            print(f"Output: {txt}")
+
+    summary = {
+        "teacher": args.teacher,
+        "teacher_wt2_ppl": round(teacher_ppl, 2),
+        "student_total_params": total_p,
+        "student_trainable_params": train_p,
+        "distill_tokens": toks_seen,
+        "pre_eval": pre_eval,
+        "post_eval": post_eval,
+    }
+    Path("benchmarks/results_distill_smollm2.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

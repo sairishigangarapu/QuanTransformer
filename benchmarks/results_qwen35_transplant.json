@@ -1,0 +1,39 @@
+{
+  "source_gguf": "DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.f16.gguf",
+  "total_params": 768874034,
+  "trainable_backbone_params": 133174834,
+  "clean_tokens_seen": 3072000,
+  "pre_eval": {
+    "val_ce": 11.8427,
+    "val_ppl": 139069.92,
+    "acc": 0.0072,
+    "auroc": 0.4205,
+    "ece": 0.5068,
+    "sel_acc_05": 0.0064
+  },
+  "post_eval_bf16": {
+    "val_ce": 4.9783,
+    "val_ppl": 145.23,
+    "acc": 0.2751,
+    "auroc": 0.8055,
+    "ece": 0.054,
+    "sel_acc_05": 0.7715
+  },
+  "post_eval_w4a16": {
+    "val_ce": 4.9792,
+    "val_ppl": 145.36,
+    "acc": 0.2762,
+    "auroc": 0.8087,
+    "ece": 0.0566,
+    "sel_acc_05": 0.7834
+  },
+  "bf16_decode_tok_s": 93.5,
+  "w4a16_decode_tok_s": 93.4,
+  "bf16_weight_mb": 2768.0,
+  "w4a16_weight_mb": 2832.5,
+  "samples": {
+    "The theory of general relativity describes gravity as": " a few-up-up-up-up-up-up-up-up-up-up-up-up-up-up-up-year-year-year-year-year-year-year-year-year-year-year-year-year-year-year-year",
+    "def binary_search(arr, target):\n": "        \"\"\"Return True if the file is a file object.\n\n        The file is a file object, the file object is a file\n        object.\n\n        \"\"\"\n        if self._mode == 'nt':\n            self._file.write(file)\n        else:\n            return self._file",
+    "The Ship of Theseus is a famous thought experiment about": " the 19th century . \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n"
+  }
+}

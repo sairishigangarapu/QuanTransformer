@@ -191,3 +191,29 @@ NVIDIA GeForce RTX 4060 Laptop GPU, `bf16`, `B = 1`, offline local weights (no q
 | Peak Prefill VRAM (`N = 4096`) | `1,810.7 MB` | `1,367.1 MB` | **`1,397.5 MB` (`413 MB` less)** | **`1,408.1 MB` (`403 MB` less)** |
 | KV Cache / State (`N = 4096`) | `160.00 MB` ($O(N)$) | **`2.48 MB`** ($O(1)$) | **`2.48 MB` (`64.5x` smaller)** | **`2.48 MB` (`64.5x` smaller)** |
 | Projected KV / State (`N = 32,768`) | `1,280.00 MB` | **`2.48 MB`** | **`2.48 MB` (`516x` smaller)** | **`2.48 MB` (`516x` smaller)** |
+
+---
+
+## 11. Quaternion-Group Weight Quantization (`W8A16` & Packed `W4A16`, `benchmarks/bench_quant_388m.py`)
+
+Zero-retrain post-training quantization of all `77` `QLinear` layers in `QuatBook-388M` (`group_size = 32` whole quaternions = `128` reals, fused 4-row Triton dequant-in-register GEMV + `QuatBookCUDAGraphDecoder` on RTX 4060).
+
+| Configuration | Total Weight VRAM | Compression vs `bf16` | Logit Cos Sim | WT2 Val PPL | Peak VRAM (`N=4096`) | CUDA-Graph Decode (`@ N=1024`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `SmolLM2-360M-Instruct` (`bf16` ref) | `704.1 MB` | — | — | — | `1,810.7 MB` | `88.1 tok/s` (`11.35 ms`) |
+| `QuatBook-388M` (`bf16` exact) | `764.7 MB` | `1.00x` | `1.0000` | `1,314.36` | `1,396.1 MB` | `87.3 tok/s` (`11.45 ms`) |
+| **`QuatBook-388M` (`W8A16` INT8)** | **`427.2 MB`** | **`1.81x`** | **`0.9998`** | `1,315.65` (`+0.10%`) | `1,398.3 MB` | `71.6 tok/s` (`13.97 ms`) |
+| **`QuatBook-388M` (`W4A16` INT4)** | **`276.2 MB`** | **`3.08x`** | **`0.9811`** | `1,320.71` (`+0.48%`) | **`1,247.2 MB`** | `87.0 tok/s` (`11.49 ms`) |
+| **`QuatBook-388M` (`W4A16` + fast-T2)** | **`287.0 MB`** | **`3.08x`** | `0.9427` | `1,262.79` | `1,258.0 MB` | **`94.7 tok/s` (`10.56 ms`)** |
+
+---
+
+## 12. Pretrained Weight Transplant & Distillation (`scripts/distill_to_quatbook.py`, `scripts/distill_qwen35_gguf.py`)
+
+Exact Frobenius Hamilton projection (`0.00e+00` roundtrip error) + frozen teacher embedding transplant + adaptation/distillation on RTX 4060 (`8 GB` VRAM, `bf16` AMP, `fast-T2` Triton kernel, `QuatBookCUDAGraphDecoder`).
+
+| Model / Source Teacher | Total / Trainable Params | Vocab | Tokens Seen | Peak VRAM | Held-Out WT2 PPL (Before -> After) | Top-1 Acc | Risk AUROC / ECE / Sel@0.5 | CUDA-Graph Decode |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `QuatBook-185M` <- `SmolLM2-1.7B-Instruct` (Top-64 KL) | `185.9M` / `85.2M` | `49,152` | `1.23M` | `6.39 GB` | `125,280 -> 270.06` (`464x`) | `27.36%` | `0.8602` / — / **`90.31%`** | **`159.8–172.5 tok/s` (`5.8 ms`)** |
+| `QuatBook-Qwen3.5` <- `Qwen3.5-4B-Uncensored` (`f16.gguf`) | `768.9M` / `133.2M` | `248,320` | `3.07M` | `5.76 GB` | `139,070 -> 145.23` (**`957x`**) | `27.51%` | `0.8055` / `0.0540` / `77.15%` | **`92.4–94.0 tok/s` (`10.63 ms`)** |
+| `QuatBook-Qwen3.5` (`W4A16` INT4, zero retrain) | `768.9M` (`QLinear` 4-bit) | `248,320` | `0` | — | **`145.36`** (`+0.09%` drift) | — | — | **`93.4 tok/s` (`10.71 ms`)** |

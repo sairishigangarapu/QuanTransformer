@@ -168,9 +168,34 @@ def test_qlinear_howell_lafon_lossless() -> None:
     print(f"[PASS] QLinear lossless modes (block4x4 / howell_lafon8 / triton_hl8 / auto): fwd_err={fwd_err:.2e}, gw_err={gw_err:.2e}")
 
 
+def test_quantized_qlinear_w4_w8() -> None:
+    from quatbook.quant import QuantizedQLinear
+
+    torch.manual_seed(11)
+    dev = get_device()
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    ref = QLinear(64, 96, bias=True).to(device=dev, dtype=dtype)
+    for bits, min_cos in ((8, 0.9995), (4, 0.985)):
+        ql = QuantizedQLinear.from_qlinear(ref, bits=bits, group_size=16)
+        for m_sz in (1, 32):
+            x = torch.randn(1, m_sz, 64, 4, device=dev, dtype=dtype)
+            with torch.no_grad():
+                y_ref = ref(x).float()
+                y_q = ql(x).float()
+                cos = torch.nn.functional.cosine_similarity(y_ref.reshape(-1), y_q.reshape(-1), dim=0).item()
+                assert cos >= min_cos, f"W{bits} M={m_sz} cos={cos:.5f} < {min_cos}"
+                # Also verify forward_real_only
+                yr_ref = ref.forward_real_only(x).float()
+                yr_q = ql.forward_real_only(x).float()
+                cos_r = torch.nn.functional.cosine_similarity(yr_ref.reshape(-1), yr_q.reshape(-1), dim=0).item()
+                assert cos_r >= min_cos, f"W{bits} real_only M={m_sz} cos={cos_r:.5f} < {min_cos}"
+    print(f"[PASS] QuantizedQLinear W8A16 & packed W4A16 (M=1 Triton + M=32 cuBLAS): cos_sim verified")
+
+
 if __name__ == "__main__":
     test_qlinear_param_efficiency()
     test_qlinear_howell_lafon_lossless()
+    test_quantized_qlinear_w4_w8()
     test_prefill_vs_streaming_decode_equivalence()
     test_strict_causality()
     test_full_gradient_flow()

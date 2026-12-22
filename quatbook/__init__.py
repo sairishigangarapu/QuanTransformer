@@ -6,6 +6,7 @@ from .checkpoint import load_safetensors_bundle, save_safetensors_bundle
 from .full_qattn import FullQAttn, FullQAttnState
 from .model import QuatBookBlock, QuatBookConfig, QuatBookCUDAGraphDecoder, QuatBookLM, QuatSwiGLU
 from .qloba import QLOBA, QLOBAState
+from .quant import QuantizedQLinear, quantize_quatbook_model
 from .stitching import stitch_grow_width
 
 __all__ = [

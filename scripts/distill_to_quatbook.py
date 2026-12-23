@@ -104,7 +104,7 @@ def transplant_teacher_weights(teacher: nn.Module, student: QuatBookLM) -> None:
     )
     student.embed.weight.copy_(t_emb.to(device=student.embed.weight.device, dtype=student.embed.weight.dtype))
     if student.logit_scale is not None:
-        student.logit_scale.fill_(0.25)  # Smooth initial logit temperature for fast KL convergence
+        student.logit_scale.fill_(1.0)  # Exact match to teacher's unscaled tied lm_head for hidden-state alignment
 
     # 2. Final RMSNorm gain (mean over each 4-tuple of teacher norm gains)
     if hasattr(t_model, "norm") and hasattr(t_model.norm, "weight"):
@@ -250,13 +250,13 @@ def main() -> None:
     parser.add_argument("--n-layers", type=int, default=8)
     parser.add_argument("--n-kv-heads", type=int, default=8)
     parser.add_argument("--ffn-mult", type=float, default=2.5)
-    parser.add_argument("--steps", type=int, default=600)
+    parser.add_argument("--steps", type=int, default=1800)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--seq-len", type=int, default=256)
-    parser.add_argument("--lr", type=float, default=8e-4)
+    parser.add_argument("--lr", type=float, default=1.5e-3)
     parser.add_argument("--topk", type=int, default=64)
-    parser.add_argument("--temp", type=float, default=2.0)
+    parser.add_argument("--temp", type=float, default=1.5)
     parser.add_argument("--out-dir", type=str, default="checkpoints/quatbook_distilled_smollm2_1.7b")
     args = parser.parse_args()
 
@@ -360,19 +360,22 @@ def main() -> None:
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_fn)
 
     print(
-        f"\n=== Stage 2: Top-{args.topk} KL Distillation + CE + Risk Calibration "
+        f"\n=== Stage 2: Hidden-State Alignment + Top-{args.topk} KL + CE + Risk Cal "
         f"({args.steps} steps, eff_bs={args.batch_size * args.grad_accum}, N={args.seq_len}) ==="
     )
     t_start = time.perf_counter()
     toks_seen = 0
     max_pos = len(train_ids) - (args.seq_len + 1)
     T = args.temp
+    best_val_ppl = 1e9
+    out_dir = Path(args.out_dir)
 
     student.train()
     for step in range(1, args.steps + 1):
         student.set_beta(2.0 + 8.0 * (step / args.steps))
         opt.zero_grad(set_to_none=True)
         kl_acc = 0.0
+        hid_acc = 0.0
         ce_acc = 0.0
         cal_acc = 0.0
 
@@ -382,31 +385,49 @@ def main() -> None:
             x, y = batch[:, :-1], batch[:, 1:]
 
             with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                t_logits = teacher(x).logits  # (B, N, V)
+                t_out = teacher.model(x, use_cache=False)
+                t_hid = t_out.last_hidden_state  # (B, N, d_real) post-RMSNorm!
+                t_logits = teacher.lm_head(t_hid)
                 top_vals, top_idx = torch.topk(t_logits, k=args.topk, dim=-1)
                 t_probs_top = F.softmax(top_vals.float() / T, dim=-1)
-                del t_logits, top_vals
+                del t_out, t_logits, top_vals
 
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                s_out = student(x)
-                s_logits = s_out["logits"]
-                s_conf = s_out["confidence"]
+                # Manual student forward to expose post-final_norm hidden state for dense alignment
+                h = student._embed_tokens(x)
+                mu_list, z_list = [], []
+                for blk in student.blocks:
+                    h, mu, z_sum, _ = blk(h, return_state=False)
+                    mu_list.append(mu.mean(dim=1))
+                    z_list.append(z_sum)
+                x_final = student.final_norm(h)
+                s_hid = x_final.reshape(x.shape[0], x.shape[1], -1)
+                s_logits = student._compute_logits(s_hid)
+                s_conf, _ = student._compute_risk_confidence(s_logits, x_final, s_hid, mu_list, z_list)
 
-                # Top-K KL divergence: gather student logits at teacher's top-K tokens
+                # 1. Dense 2048-dim Hidden-State Alignment (MSE + Cosine -> aligns directly to frozen lm_head!)
+                s_hf = s_hid.float()
+                t_hf = t_hid.float()
+                mse_hid = F.mse_loss(s_hf, t_hf)
+                cos_hid = (1.0 - F.cosine_similarity(s_hf, t_hf, dim=-1)).mean()
+                hid_loss = mse_hid + 2.0 * cos_hid
+
+                # 2. Top-K KL divergence
                 s_top = torch.gather(s_logits.float(), dim=-1, index=top_idx)
                 s_log_probs_top = F.log_softmax(s_top / T, dim=-1)
                 kl_loss = (t_probs_top * (torch.log(t_probs_top.clamp(min=1e-9)) - s_log_probs_top)).sum(dim=-1).mean() * (T * T)
 
-                # Hard CE + BCE Risk Calibration
+                # 3. Hard CE + BCE Risk Calibration
                 ce_loss = F.cross_entropy(s_logits.float().reshape(-1, vocab_size), y.reshape(-1))
                 with torch.no_grad():
                     is_corr = (s_logits.argmax(dim=-1) == y).float().reshape(-1)
                 with torch.autocast(device_type="cuda", enabled=False):
                     cal_loss = F.binary_cross_entropy(s_conf.float().reshape(-1).clamp(1e-5, 1.0 - 1e-5), is_corr)
 
-                loss = (0.7 * kl_loss + 0.3 * ce_loss + 0.5 * cal_loss) / args.grad_accum
+                loss = (0.5 * hid_loss + 0.6 * kl_loss + 0.4 * ce_loss + 0.3 * cal_loss) / args.grad_accum
 
             loss.backward()
+            hid_acc += hid_loss.item() / args.grad_accum
             kl_acc += kl_loss.item() / args.grad_accum
             ce_acc += ce_loss.item() / args.grad_accum
             cal_acc += cal_loss.item() / args.grad_accum
@@ -416,12 +437,24 @@ def main() -> None:
         opt.step()
         sched.step()
 
-        if step in (1, 25, 50, 100, 200, 300, 450, args.steps):
+        if step in (1, 50, 150, 300, 600, 900, 1200, 1500, args.steps):
             elapsed = time.perf_counter() - t_start
             vram_gb = torch.cuda.max_memory_allocated() / (1024.0 ** 3)
+            val_msg = ""
+            if step >= 300 and step % 300 == 0:
+                ev = evaluate_model(student, val_ids, args.seq_len, dev, n_batches=16)
+                student.train()
+                val_msg = f" | val_PPL={ev['val_ppl']:6.2f} (acc={ev['acc']*100:4.1f}%)"
+                if ev["val_ppl"] < best_val_ppl:
+                    best_val_ppl = ev["val_ppl"]
+                    save_safetensors_bundle(
+                        student,
+                        out_dir,
+                        metadata={"teacher": args.teacher, "step": str(step), "val_ppl": str(best_val_ppl)},
+                    )
             print(
-                f"  step {step:4d}/{args.steps} | KL={kl_acc:6.3f} | CE={ce_acc:6.3f} | "
-                f"cal={cal_acc:5.3f} | {toks_seen/elapsed:7.0f} tok/s | peak_VRAM={vram_gb:.2f} GB"
+                f"  step {step:4d}/{args.steps} | hid={hid_acc:5.3f} | KL={kl_acc:5.3f} | CE={ce_acc:5.3f} | "
+                f"cal={cal_acc:4.3f} | {toks_seen/elapsed:6.0f} tok/s | VRAM={vram_gb:.2f}GB{val_msg}"
             )
 
     # Final evaluation

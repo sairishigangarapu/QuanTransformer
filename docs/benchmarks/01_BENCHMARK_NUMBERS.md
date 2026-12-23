@@ -215,6 +215,8 @@ Exact Frobenius Hamilton projection (`0.00e+00` roundtrip error) + frozen teache
 | Model / Source Teacher | Total / Trainable Params | Vocab | Tokens Seen | Peak VRAM | Held-Out WT2 PPL (Before -> After) | Top-1 Acc | Risk AUROC / ECE / Sel@0.5 | CUDA-Graph Decode |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `QuatBook-185M` <- `SmolLM2-1.7B` (WT2, Hid + Top-64 KL) | `185.9M` / `85.2M` | `49,152` | `3.69M` | `6.36 GB` | `125,280 -> 111.76` (`106.88` best) | **`33.2%`** (`34.1%` best) | **`0.8602`** / — / **`83.87%`** | **`158.4–171.1 tok/s` (`5.84 ms`)** |
-| **`QuatBook-185M-Ultra` <- `SmolLM2-1.7B` (`FineWeb-Edu 100M`)** | `185.9M` / `85.2M` | `49,152` | `8.19M` | `6.36 GB` | `550.10 ->` **`67.71`** (**`8.12x`**) | `30.57%` | `0.8161` / — / `76.11%` | **`172.1–172.6 tok/s` (`5.79 ms`)** |
+| `QuatBook-185M-Ultra` <- `SmolLM2-1.7B` (`FineWeb-Edu 100M`) | `185.9M` / `85.2M` | `49,152` | `8.19M` | `6.36 GB` | `550.10 -> 67.71` (`8.12x`) | `30.57%` | `0.8161` / — / `76.11%` | `172.1–172.6 tok/s` (`5.79 ms`) |
+| **`QuatBook-185M-Overnight` <- `SmolLM2-1.7B` (`FineWeb-Edu 100M`)** | `185.9M` / `85.2M` | `49,152` | **`49.15M`** | `6.36 GB` | `550.10 ->` **`32.33`** (`32.26` best, **`17.0x`**) | **`36.56%`** | **`0.8155`** / — / `74.56%` | **`171.3–173.0 tok/s` (`5.78 ms`)** |
+| **`QuatBook-185M-Overnight` (`W4A16` INT4, `261.7 MB`)** | `185.9M` (`QLinear` 4-bit) | `49,152` | `0` | — | **`32.93`** (`+1.72%` drift) | **`36.13%`** | — | **`169.1 tok/s` (`5.91 ms`)** |
 | `QuatBook-Qwen3.5` <- `Qwen3.5-4B-Uncensored` (`f16.gguf`) | `768.9M` / `133.2M` | `248,320` | `3.07M` | `5.76 GB` | `139,070 -> 145.23` (**`957x`**) | `27.51%` | `0.8055` / `0.0540` / `77.15%` | **`92.4–94.0 tok/s` (`10.63 ms`)** |
 | `QuatBook-Qwen3.5` (`W4A16` INT4, zero retrain) | `768.9M` (`QLinear` 4-bit) | `248,320` | `0` | — | **`145.36`** (`+0.09%` drift) | — | — | **`93.4 tok/s` (`10.71 ms`)** |

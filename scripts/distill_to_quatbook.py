@@ -261,6 +261,8 @@ def main() -> None:
     parser.add_argument("--train-bin", type=str, default="")
     parser.add_argument("--val-bin", type=str, default="")
     parser.add_argument("--resume", type=str, default="")
+    parser.add_argument("--eval-every", type=int, default=500)
+    parser.add_argument("--results-json", type=str, default="benchmarks/results_distill_smollm2.json")
     parser.add_argument("--out-dir", type=str, default="checkpoints/quatbook_distilled_smollm2_1.7b")
     args = parser.parse_args()
 
@@ -459,15 +461,15 @@ def main() -> None:
         opt.step()
         sched.step()
 
-        log_every = max(250, args.steps // 20)
-        if step in (1, 50, 150) or step % log_every == 0 or step == args.steps:
+        log_every = max(100, args.eval_every)
+        if step in (1, 50, 200) or step % log_every == 0 or step == args.steps:
             elapsed = time.perf_counter() - t_start
             vram_gb = torch.cuda.max_memory_allocated() / (1024.0 ** 3)
             val_msg = ""
             if step >= log_every and (step % log_every == 0 or step == args.steps):
-                ev = evaluate_model(student, val_ids, args.seq_len, dev, n_batches=16)
+                ev = evaluate_model(student, val_ids, args.seq_len, dev, n_batches=24)
                 student.train()
-                val_msg = f" | val_PPL={ev['val_ppl']:6.2f} (acc={ev['acc']*100:4.1f}%)"
+                val_msg = f" | val_PPL={ev['val_ppl']:6.2f} (acc={ev['acc']*100:4.1f}%, auroc={ev['auroc']:.3f})"
                 if ev["val_ppl"] < best_val_ppl:
                     best_val_ppl = ev["val_ppl"]
                     save_safetensors_bundle(
@@ -475,6 +477,7 @@ def main() -> None:
                         out_dir,
                         metadata={"teacher": args.teacher, "step": str(step), "val_ppl": str(best_val_ppl)},
                     )
+                    tokenizer.save_pretrained(str(out_dir))
             print(
                 f"  step {step:5d}/{args.steps} | hid={hid_acc:5.3f} | KL={kl_acc:5.3f} | CE={ce_acc:5.3f} | "
                 f"cal={cal_acc:4.3f} | {toks_seen/elapsed:6.0f} tok/s | VRAM={vram_gb:.2f}GB{val_msg}"
@@ -537,7 +540,7 @@ def main() -> None:
         "pre_eval": pre_eval,
         "post_eval": post_eval,
     }
-    Path("benchmarks/results_distill_smollm2.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    Path(args.results_json).write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

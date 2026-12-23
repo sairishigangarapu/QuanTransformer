@@ -196,6 +196,7 @@ class QuatBookLM(nn.Module):
         )
 
     def set_beta(self, beta: float) -> None:
+        self.cfg.beta = beta
         for blk in self.blocks:
             blk.attn.set_beta(beta)
 

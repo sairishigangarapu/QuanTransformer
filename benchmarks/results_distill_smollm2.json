@@ -1,21 +1,21 @@
 {
   "teacher": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
-  "teacher_wt2_ppl": 10.43,
+  "teacher_wt2_ppl": 8.86,
   "student_total_params": 185904210,
   "student_trainable_params": 85240914,
-  "distill_tokens": 3686400,
+  "distill_tokens": 6144000,
   "pre_eval": {
-    "val_ce": 23.8652,
-    "val_ppl": 485165195.41,
-    "acc": 0.0,
-    "auroc": 0.5,
-    "sel_acc_05": 0.0
+    "val_ce": 4.9851,
+    "val_ppl": 146.21,
+    "acc": 0.256,
+    "auroc": 0.8078,
+    "sel_acc_05": 0.8064
   },
   "post_eval": {
-    "val_ce": 4.7164,
-    "val_ppl": 111.76,
-    "acc": 0.332,
-    "auroc": 0.8602,
-    "sel_acc_05": 0.8387
+    "val_ce": 4.2153,
+    "val_ppl": 67.71,
+    "acc": 0.3057,
+    "auroc": 0.8161,
+    "sel_acc_05": 0.7611
   }
 }

@@ -31,6 +31,7 @@ import sys
 import time
 from typing import Dict, List, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -40,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from quatbook import QuatBookConfig, QuatBookCUDAGraphDecoder, QuatBookLM
 from quatbook.algebra import QLinear
-from quatbook.checkpoint import save_safetensors_bundle
+from quatbook.checkpoint import load_safetensors_bundle, save_safetensors_bundle
 
 
 def project_real_to_qlinear(m_real: torch.Tensor, d_out: int, d_in: int) -> torch.Tensor:
@@ -257,6 +258,9 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1.5e-3)
     parser.add_argument("--topk", type=int, default=64)
     parser.add_argument("--temp", type=float, default=1.5)
+    parser.add_argument("--train-bin", type=str, default="")
+    parser.add_argument("--val-bin", type=str, default="")
+    parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--out-dir", type=str, default="checkpoints/quatbook_distilled_smollm2_1.7b")
     args = parser.parse_args()
 
@@ -289,34 +293,47 @@ def main() -> None:
         f"V={vocab_size}, VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB"
     )
 
-    # Tokenize local multi-domain training & validation corpora with teacher's exact tokenizer
-    print("\n=== Tokenizing Multi-Domain Corpus (WikiText-2 + Python-Stdlib + TinyShakespeare) ===")
-    train_ids = build_token_stream(
-        tokenizer,
-        [Path("data/wikitext2/train.txt"), Path("data/pycode_stdlib.txt"), Path("data/tinyshakespeare.txt")],
-    )
-    val_ids = build_token_stream(tokenizer, [Path("data/wikitext2/valid.txt")])
-    print(f"Train tokens: {len(train_ids):,} | Val (WikiText-2) tokens: {len(val_ids):,}")
+    if args.train_bin and Path(args.train_bin).exists():
+        print(f"\n=== Loading Zero-Copy Memmap Corpus: {args.train_bin} ===")
+        train_mm = np.memmap(args.train_bin, dtype=np.uint16, mode="r")
+        val_mm = np.memmap(args.val_bin, dtype=np.uint16, mode="r")
+        train_ids = train_mm
+        val_ids = torch.from_numpy(np.array(val_mm[:131072], dtype=np.int64))
+        print(f"Memmap Train tokens: {len(train_ids):,} | Val tokens: {len(val_ids):,}")
+    else:
+        # Tokenize local multi-domain training & validation corpora with teacher's exact tokenizer
+        print("\n=== Tokenizing Multi-Domain Corpus (WikiText-2 + Python-Stdlib + TinyShakespeare) ===")
+        train_ids = build_token_stream(
+            tokenizer,
+            [Path("data/wikitext2/train.txt"), Path("data/pycode_stdlib.txt"), Path("data/tinyshakespeare.txt")],
+        )
+        val_ids = build_token_stream(tokenizer, [Path("data/wikitext2/valid.txt")])
+        print(f"Train tokens: {len(train_ids):,} | Val (WikiText-2) tokens: {len(val_ids):,}")
 
-    # Build QuatBook student matching teacher's exact width & vocab
-    s_cfg = QuatBookConfig(
-        vocab_size=vocab_size,
-        d_quat=d_quat,
-        n_layers=args.n_layers,
-        n_heads=n_heads,
-        n_kv_heads=args.n_kv_heads,
-        window_size=32,
-        chunk_size=32,
-        ffn_mult=args.ffn_mult,
-        rope_base=rope_base,
-        tie_embeddings=True,
-        alpha_ce=0.5,
-        lambda_cal=0.5,
-        qlinear_mode="auto",
-        use_local_rotation=False,  # fast-T2 Triton kernel
-    )
-    student = QuatBookLM(s_cfg).to(device=dev, dtype=torch.bfloat16)
-    transplant_teacher_weights(teacher, student)
+    # Build or resume QuatBook student matching teacher's exact width & vocab
+    if args.resume and Path(args.resume).exists():
+        print(f"Resuming student from {args.resume} ...")
+        student, s_cfg = load_safetensors_bundle(args.resume, device=str(dev))
+        student = student.to(device=dev, dtype=torch.bfloat16)
+    else:
+        s_cfg = QuatBookConfig(
+            vocab_size=vocab_size,
+            d_quat=d_quat,
+            n_layers=args.n_layers,
+            n_heads=n_heads,
+            n_kv_heads=args.n_kv_heads,
+            window_size=32,
+            chunk_size=32,
+            ffn_mult=args.ffn_mult,
+            rope_base=rope_base,
+            tie_embeddings=True,
+            alpha_ce=0.5,
+            lambda_cal=0.5,
+            qlinear_mode="auto",
+            use_local_rotation=False,  # fast-T2 Triton kernel
+        )
+        student = QuatBookLM(s_cfg).to(device=dev, dtype=torch.bfloat16)
+        transplant_teacher_weights(teacher, student)
 
     # Freeze transplanted embeddings/lm_head to save ~1.2 GB AdamW state & preserve teacher vocab geometry
     student.embed.weight.requires_grad_(False)
@@ -380,8 +397,13 @@ def main() -> None:
         cal_acc = 0.0
 
         for _ in range(args.grad_accum):
-            starts = torch.randint(0, max_pos, (args.batch_size,))
-            batch = torch.stack([train_ids[s : s + args.seq_len + 1] for s in starts]).to(dev, non_blocking=True)
+            starts = torch.randint(0, max_pos, (args.batch_size,)).tolist()
+            if isinstance(train_ids, np.memmap):
+                batch = torch.from_numpy(
+                    np.stack([train_ids[s : s + args.seq_len + 1] for s in starts]).astype(np.int64)
+                ).to(dev, non_blocking=True)
+            else:
+                batch = torch.stack([train_ids[s : s + args.seq_len + 1] for s in starts]).to(dev, non_blocking=True)
             x, y = batch[:, :-1], batch[:, 1:]
 
             with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
@@ -437,11 +459,12 @@ def main() -> None:
         opt.step()
         sched.step()
 
-        if step in (1, 50, 150, 300, 600, 900, 1200, 1500, args.steps):
+        log_every = max(250, args.steps // 20)
+        if step in (1, 50, 150) or step % log_every == 0 or step == args.steps:
             elapsed = time.perf_counter() - t_start
             vram_gb = torch.cuda.max_memory_allocated() / (1024.0 ** 3)
             val_msg = ""
-            if step >= 300 and step % 300 == 0:
+            if step >= log_every and (step % log_every == 0 or step == args.steps):
                 ev = evaluate_model(student, val_ids, args.seq_len, dev, n_batches=16)
                 student.train()
                 val_msg = f" | val_PPL={ev['val_ppl']:6.2f} (acc={ev['acc']*100:4.1f}%)"
@@ -453,7 +476,7 @@ def main() -> None:
                         metadata={"teacher": args.teacher, "step": str(step), "val_ppl": str(best_val_ppl)},
                     )
             print(
-                f"  step {step:4d}/{args.steps} | hid={hid_acc:5.3f} | KL={kl_acc:5.3f} | CE={ce_acc:5.3f} | "
+                f"  step {step:5d}/{args.steps} | hid={hid_acc:5.3f} | KL={kl_acc:5.3f} | CE={ce_acc:5.3f} | "
                 f"cal={cal_acc:4.3f} | {toks_seen/elapsed:6.0f} tok/s | VRAM={vram_gb:.2f}GB{val_msg}"
             )
 

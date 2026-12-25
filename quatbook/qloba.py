@@ -162,6 +162,7 @@ class QLOBA(nn.Module):
         use_local_rotation: bool = True,
         use_dynamic_spread: bool = True,
         use_global_book: bool = True,
+        residual_rank: int = 0,
     ) -> None:
         super().__init__()
         assert d_quat % n_heads == 0, "d_quat must be divisible by n_heads"
@@ -181,10 +182,10 @@ class QLOBA(nn.Module):
         self.use_global_book = use_global_book
 
         # Quaternion projections (Grouped-Book Attention: Ask/Val use n_kv_heads)
-        self.w_bid = QLinear(d_quat, d_quat, mode=qlinear_mode)
-        self.w_ask = QLinear(d_quat, self.d_kv, mode=qlinear_mode)
-        self.w_val = QLinear(d_quat, self.d_kv, mode=qlinear_mode)
-        self.w_out = QLinear(d_quat, d_quat, init_scale=out_init_scale, mode=qlinear_mode)
+        self.w_bid = QLinear(d_quat, d_quat, mode=qlinear_mode, residual_rank=residual_rank)
+        self.w_ask = QLinear(d_quat, self.d_kv, mode=qlinear_mode, residual_rank=residual_rank)
+        self.w_val = QLinear(d_quat, self.d_kv, mode=qlinear_mode, residual_rank=residual_rank)
+        self.w_out = QLinear(d_quat, d_quat, init_scale=out_init_scale, mode=qlinear_mode, residual_rank=residual_rank)
 
         # Microstructure control heads
         in_real = 4 * d_quat

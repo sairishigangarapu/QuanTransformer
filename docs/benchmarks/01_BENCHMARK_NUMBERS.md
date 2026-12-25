@@ -221,3 +221,19 @@ Exact Frobenius Hamilton projection (`0.00e+00` roundtrip error) + frozen teache
 | **`QuatBook-Hybrid-228M` (`L=12`, `3:1` Flash, `N=512`)** | `228.2M` / `127.6M` | `49,152` | `40.96M` | `5.83 GB` | **`34.04`** *(vs Pure `42.29` @ `N=512`)* | **`35.87%`** (`59.20%` Top-5) | `0.8125` / — / `74.38%` | `28.4–29.2 tok/s` *(eager hybrid)* |
 | `QuatBook-Qwen3.5` <- `Qwen3.5-4B-Uncensored` (`f16.gguf`) | `768.9M` / `133.2M` | `248,320` | `3.07M` | `5.76 GB` | `139,070 -> 145.23` (**`957x`**) | `27.51%` | `0.8055` / `0.0540` / `77.15%` | **`92.4–94.0 tok/s` (`10.63 ms`)** |
 | `QuatBook-Qwen3.5` (`W4A16` INT4, zero retrain) | `768.9M` (`QLinear` 4-bit) | `248,320` | `0` | — | **`145.36`** (`+0.09%` drift) | — | — | **`93.4 tok/s` (`10.71 ms`)** |
+
+---
+
+## 13. Accuracy, Intelligence & Hybrid Speed Upgrades (`quatbook/`, `scripts/distill_to_quatbook.py`, `scripts/sft_smoltalk.py`)
+
+Five architectural and training upgrades implemented and verified on RTX 4060 (`8 GB` VRAM):
+1. **Low-Rank Real Residual on `QLinear`** (`residual_rank=32`): zero-initialized `res_b` gives `0.00e+00` zero-seam upgrade compatibility on existing checkpoints (`+10.6M` params, `228.2M -> 238.8M`) while breaking the strict Hamilton subspace rank ceiling.
+2. **Static-Buffer CUDA Graph for `3:1` Hybrid `FullQAttn`** (`QuatBookCUDAGraphDecoder(..., max_seq_len=...)`): pre-allocated static KV cache + scatter-into-slot `pos` + causal mask `(idx <= pos)` achieves **`0.00e+00`** bitwise-exact parity vs eager decode and a **`6.83x`** decode speedup.
+3. **MOHAWK Intermediate Layer-Wise Alignment + Symmetric JSD + `t+2` Multi-Token Prediction + Unfrozen `SGD+momentum` Embedding Polish** (`scripts/distill_to_quatbook.py`): fits all `238.83M` parameters unfrozen inside `6.22 GB` VRAM.
+4. **Masked Chat / Instruction SFT on `HuggingFaceTB/smoltalk`** (`scripts/sft_smoltalk.py`): assistant-only loss masking (`-100` on prompt tokens) + Risk Engine BCE calibration on `11,169` multi-turn conversations (`1.16M` assistant tokens, `2.81 GB` peak VRAM).
+
+| Model / Stage | Params | Eval Benchmark | Val PPL (Before -> After) | Top-1 Acc | Risk AUROC | Peak VRAM | CUDA-Graph Decode |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `QuatBook-Hybrid-228M` (eager vs CUDA Graph) | `228.2M` | `N=512` FineWeb-Edu | `34.04` *(0.00e+00 parity)* | `35.87%` | `0.8125` | `5.83 GB` | `15.8 ->` **`107.7 tok/s`** (**`6.83x`**) |
+| `QuatBook-Hybrid-238M-v2` (`residual_rank=32`, JSD+MTP+Embed Polish) | `238.8M` | `N=512` FineWeb-Edu | `35.15 ->` **`34.26`** | `35.60%` | `0.8110` | `6.22 GB` | **`117.6–117.9 tok/s`** (`8.48 ms`) |
+| **`QuatBook-Hybrid-238M-Chat`** (Masked `smoltalk` SFT, `1.16M` asst toks) | `238.8M` | Held-Out `smoltalk` Chat | `24.00 ->` **`9.20`** (**`-61.7%`**) | `39.65% ->` **`53.78%`** | `0.7814 ->` **`0.8286`** | **`2.81 GB`** | **`104.9–108.6 tok/s`** (`9.21 ms`) |

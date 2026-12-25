@@ -160,16 +160,25 @@ class QLinear(nn.Module):
         bias: bool = False,
         init_scale: float = 1.0,
         mode: str = "auto",
+        residual_rank: int = 0,
     ) -> None:
         super().__init__()
         self.d_in = d_in
         self.d_out = d_out
         self.mode = mode
+        self.residual_rank = residual_rank
         self.weight = nn.Parameter(init_quaternion_weight(d_out, d_in, scale=init_scale))
         if bias:
             self.bias = nn.Parameter(torch.zeros(d_out, 4))
         else:
             self.register_parameter("bias", None)
+        if residual_rank > 0:
+            # Zero-init B so attaching a low-rank real bypass is zero-seam on existing checkpoints
+            self.res_a = nn.Parameter(torch.randn(residual_rank, 4 * d_in) * (1.0 / math.sqrt(4.0 * d_in)))
+            self.res_b = nn.Parameter(torch.zeros(4 * d_out, residual_rank))
+        else:
+            self.register_parameter("res_a", None)
+            self.register_parameter("res_b", None)
 
     def _resolved_mode(self, x: torch.Tensor) -> str:
         if self.mode != "auto":
@@ -264,6 +273,13 @@ class QLinear(nn.Module):
             y = self._forward_naive16(x)
         else:
             raise ValueError(f"Unknown QLinear mode '{mode}'")
+        if self.res_a is not None and self.res_b is not None:
+            lead = x.shape[:-2]
+            m = int(x.numel() // (self.d_in * 4))
+            xf = x.reshape(m, 4 * self.d_in)
+            ra = self.res_a.to(dtype=x.dtype)
+            rb = self.res_b.to(dtype=x.dtype)
+            y = y + F.linear(F.linear(xf, ra), rb).reshape(*lead, self.d_out, 4)
         if self.bias is not None:
             y = y + self.bias
         return y

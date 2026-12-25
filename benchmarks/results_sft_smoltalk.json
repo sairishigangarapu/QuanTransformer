@@ -1,0 +1,37 @@
+{
+  "base_ckpt": "checkpoints/quatbook_hybrid_12l_v2",
+  "steps": 600,
+  "assistant_tokens": 1157535,
+  "pre_eval": {
+    "val_ce": 3.1779,
+    "val_ppl": 24.0,
+    "acc": 0.3965,
+    "auroc": 0.7814
+  },
+  "post_eval": {
+    "val_ce": 2.2189,
+    "val_ppl": 9.2,
+    "acc": 0.5378,
+    "auroc": 0.8286
+  },
+  "demos": [
+    {
+      "prompt": "Explain how a computer monitor displays colors in simple terms.",
+      "reply": "A computer monitor displays colors in simple terms.",
+      "tok_s": 108.6,
+      "avg_conf": 0.813
+    },
+    {
+      "prompt": "Write a Python function to perform breadth-first search (BFS) on a graph.",
+      "reply": "Here's a Python function that implements the length-first search:\n\n```python\ndef find_length_width(inch, width=10):\n    height = 24.5 * width / width\n    width = 39.5 * height - height\n        height = 8.5 * height\n\n    height = 7.5 * height - height + height\n\n    height = 24.5 * height\n    height = 6.5 * height - height\n```\n\nThis function works by breaking the `pattern` into three categories:\n\n```python",
+      "tok_s": 104.9,
+      "avg_conf": 0.562
+    },
+    {
+      "prompt": "What is the Ship of Theseus paradox?",
+      "reply": "The Ship of Theseus paradox is a testament to the human nature and the possibility of an unitary event or event that could have occurred in such a situation.",
+      "tok_s": 108.0,
+      "avg_conf": 0.454
+    }
+  ]
+}

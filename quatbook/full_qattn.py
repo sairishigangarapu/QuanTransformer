@@ -53,6 +53,7 @@ class FullQAttn(nn.Module):
         beta: float = 2.0,
         qlinear_mode: str = "auto",
         use_local_rotation: bool = True,
+        residual_rank: int = 0,
     ) -> None:
         super().__init__()
         assert d_quat % n_heads == 0, "d_quat must be divisible by n_heads"
@@ -67,10 +68,10 @@ class FullQAttn(nn.Module):
         self.beta = beta
         self.use_local_rotation = use_local_rotation
 
-        self.w_bid = QLinear(d_quat, d_quat, mode=qlinear_mode)
-        self.w_ask = QLinear(d_quat, self.d_kv, mode=qlinear_mode)
-        self.w_val = QLinear(d_quat, self.d_kv, mode=qlinear_mode)
-        self.w_out = QLinear(d_quat, d_quat, init_scale=out_init_scale, mode=qlinear_mode)
+        self.w_bid = QLinear(d_quat, d_quat, mode=qlinear_mode, residual_rank=residual_rank)
+        self.w_ask = QLinear(d_quat, self.d_kv, mode=qlinear_mode, residual_rank=residual_rank)
+        self.w_val = QLinear(d_quat, self.d_kv, mode=qlinear_mode, residual_rank=residual_rank)
+        self.w_out = QLinear(d_quat, d_quat, init_scale=out_init_scale, mode=qlinear_mode, residual_rank=residual_rank)
 
         self.tau_proj = nn.Linear(4 * d_quat, n_heads)
         nn.init.normal_(self.tau_proj.weight, std=0.02)
@@ -170,20 +171,30 @@ class FullQAttn(nn.Module):
         bsz, d_quat, _ = xbar_t.shape
         h, h_kv, dh = self.n_heads, self.n_kv_heads, self.head_dim
         xflat = xbar_t.reshape(bsz, 4 * d_quat)
+        pos = state.pos
+        is_static = isinstance(pos, torch.Tensor)
 
         b = self.w_bid(xbar_t).view(bsz, h, 1, dh, 4)
         a = self.w_ask(xbar_t).view(bsz, h_kv, 1, dh, 4)
         v = self.w_val(xbar_t).view(bsz, h_kv, 1, dh, 4)
 
-        b_rot = self.rope(b, pos_offset=state.pos)
-        a_rot = self.rope(a, pos_offset=state.pos)
+        b_rot = self.rope(b, pos_offset=pos)
+        a_rot = self.rope(a, pos_offset=pos)
 
-        k_rot = torch.cat((state.k_rot, a_rot), dim=2)
-        k_raw = torch.cat((state.k_raw, a), dim=2)
-        v_all = torch.cat((state.v, v), dim=2)
+        if is_static:
+            # CUDA-Graph-safe static KV ring buffer: scatter into slot `pos` in-place!
+            max_len = state.k_rot.shape[2]
+            slot = pos.clamp(max=max_len - 1).view(1, 1, 1, 1, 1).expand(bsz, h_kv, 1, dh, 4)
+            state.k_rot.scatter_(2, slot, a_rot)
+            state.k_raw.scatter_(2, slot, a)
+            state.v.scatter_(2, slot, v)
+            k_rot, k_raw, v_all = state.k_rot, state.k_raw, state.v
+        else:
+            k_rot = torch.cat((state.k_rot, a_rot), dim=2)
+            k_raw = torch.cat((state.k_raw, a), dim=2)
+            v_all = torch.cat((state.v, v), dim=2)
 
         k_rot_rep = self._repeat_kv(k_rot)
-        k_raw_rep = self._repeat_kv(k_raw)
         v_rep = self._repeat_kv(v_all)
 
         tau = self.tau_proj(xflat)  # (B, H)
@@ -193,15 +204,24 @@ class FullQAttn(nn.Module):
             q_f = b_rot.reshape(bsz, h, 1, 4 * dh)
             k_f = k_rot_rep.reshape(bsz, h, k_rot_rep.shape[2], 4 * dh)
             v_f = v_rep.reshape(bsz, h, v_rep.shape[2], 4 * dh)
-            y_f = F.scaled_dot_product_attention(q_f, k_f, v_f, is_causal=False).squeeze(2)
+            if is_static:
+                idx = torch.arange(k_f.shape[2], device=xbar_t.device)
+                attn_mask = (idx <= pos).view(1, 1, 1, -1)
+                y_f = F.scaled_dot_product_attention(q_f, k_f, v_f, attn_mask=attn_mask).squeeze(2)
+            else:
+                y_f = F.scaled_dot_product_attention(q_f, k_f, v_f, is_causal=False).squeeze(2)
             g_fill = torch.sigmoid(-tau)
             mu_t = 1.0 - g_fill
             y_h = (g_fill.unsqueeze(-1) * y_f).reshape(bsz, h, dh, 4)
         else:
+            k_raw_rep = self._repeat_kv(k_raw)
             score_re = qinner(b_rot.squeeze(2).unsqueeze(2), k_rot_rep, dim=-2)[..., 0] * scale
             torque_im = qinner(b.squeeze(2).unsqueeze(2), k_raw_rep, dim=-2)[..., 1:] * scale
 
             e = self._spread_act(score_re - tau.unsqueeze(-1))  # (B, H, T+1)
+            if is_static:
+                idx = torch.arange(e.shape[-1], device=xbar_t.device)
+                e = e * (idx <= pos).view(1, 1, -1)
             u = qexp_safe(torque_im)  # (B, H, T+1, 4)
 
             sigma_tot = self.eps0 + e.sum(dim=-1)  # (B, H)
@@ -212,8 +232,11 @@ class FullQAttn(nn.Module):
         y = y_h.reshape(bsz, d_quat, 4)
         out_t = self.w_out(y)
 
-        depth = torch.full((bsz,), float(state.pos), device=xbar_t.device, dtype=xbar_t.dtype)
+        if is_static:
+            depth = pos.to(dtype=xbar_t.dtype).expand(bsz)
+        else:
+            depth = torch.full((bsz,), float(pos), device=xbar_t.device, dtype=xbar_t.dtype)
         z_summary_t = torch.stack((depth, mu_t.mean(dim=1)), dim=-1)
 
-        new_state = FullQAttnState(k_rot=k_rot, k_raw=k_raw, v=v_all, pos=state.pos + 1)
+        new_state = FullQAttnState(k_rot=k_rot, k_raw=k_raw, v=v_all, pos=pos + 1)
         return out_t, mu_t, z_summary_t, new_state

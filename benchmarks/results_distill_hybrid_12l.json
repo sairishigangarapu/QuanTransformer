@@ -1,0 +1,21 @@
+{
+  "teacher": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+  "teacher_wt2_ppl": 8.66,
+  "student_total_params": 228212322,
+  "student_trainable_params": 127549026,
+  "distill_tokens": 40960000,
+  "pre_eval": {
+    "val_ce": 21.7865,
+    "val_ppl": 485165195.41,
+    "acc": 0.0,
+    "auroc": 0.5,
+    "sel_acc_05": 0.0
+  },
+  "post_eval": {
+    "val_ce": 3.5276,
+    "val_ppl": 34.04,
+    "acc": 0.359,
+    "auroc": 0.8125,
+    "sel_acc_05": 0.7438
+  }
+}

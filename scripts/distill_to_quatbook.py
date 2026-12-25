@@ -33,6 +33,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
+from torch.utils.checkpoint import checkpoint as grad_ckpt
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -250,6 +251,8 @@ def main() -> None:
     parser.add_argument("--teacher", type=str, default="HuggingFaceTB/SmolLM2-1.7B-Instruct")
     parser.add_argument("--n-layers", type=int, default=8)
     parser.add_argument("--n-kv-heads", type=int, default=8)
+    parser.add_argument("--full-attn-every", type=int, default=0)
+    parser.add_argument("--window-size", type=int, default=32)
     parser.add_argument("--ffn-mult", type=float, default=2.5)
     parser.add_argument("--steps", type=int, default=1800)
     parser.add_argument("--batch-size", type=int, default=2)
@@ -258,6 +261,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1.5e-3)
     parser.add_argument("--topk", type=int, default=64)
     parser.add_argument("--temp", type=float, default=1.5)
+    parser.add_argument("--anneal-hid", action="store_true")
+    parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument("--train-bin", type=str, default="")
     parser.add_argument("--val-bin", type=str, default="")
     parser.add_argument("--resume", type=str, default="")
@@ -324,15 +329,16 @@ def main() -> None:
             n_layers=args.n_layers,
             n_heads=n_heads,
             n_kv_heads=args.n_kv_heads,
-            window_size=32,
+            window_size=args.window_size,
             chunk_size=32,
             ffn_mult=args.ffn_mult,
             rope_base=rope_base,
+            full_attn_every=args.full_attn_every,
             tie_embeddings=True,
             alpha_ce=0.5,
             lambda_cal=0.5,
             qlinear_mode="auto",
-            use_local_rotation=False,  # fast-T2 Triton kernel
+            use_local_rotation=False,  # fast-T2 Triton kernel + FlashAttention-2 on hybrid layers
         )
         student = QuatBookLM(s_cfg).to(device=dev, dtype=torch.bfloat16)
         transplant_teacher_weights(teacher, student)
@@ -421,7 +427,10 @@ def main() -> None:
                 h = student._embed_tokens(x)
                 mu_list, z_list = [], []
                 for blk in student.blocks:
-                    h, mu, z_sum, _ = blk(h, return_state=False)
+                    if args.grad_checkpoint:
+                        h, mu, z_sum, _ = grad_ckpt(blk, h, False, use_reentrant=False)
+                    else:
+                        h, mu, z_sum, _ = blk(h, return_state=False)
                     mu_list.append(mu.mean(dim=1))
                     z_list.append(z_sum)
                 x_final = student.final_norm(h)
@@ -448,7 +457,12 @@ def main() -> None:
                 with torch.autocast(device_type="cuda", enabled=False):
                     cal_loss = F.binary_cross_entropy(s_conf.float().reshape(-1).clamp(1e-5, 1.0 - 1e-5), is_corr)
 
-                loss = (0.5 * hid_loss + 0.6 * kl_loss + 0.4 * ce_loss + 0.3 * cal_loss) / args.grad_accum
+                # Anneal hid_loss -> 0 when --anneal-hid is set so sharp KL + CE dominate Top-1 accuracy!
+                if args.anneal_hid:
+                    hid_w = max(0.0, 0.3 * (1.0 - step / max(1.0, 0.25 * args.steps)))
+                    loss = (hid_w * hid_loss + 0.65 * kl_loss + 0.45 * ce_loss + 0.15 * cal_loss) / args.grad_accum
+                else:
+                    loss = (0.5 * hid_loss + 0.6 * kl_loss + 0.4 * ce_loss + 0.3 * cal_loss) / args.grad_accum
 
             loss.backward()
             hid_acc += hid_loss.item() / args.grad_accum
@@ -505,9 +519,10 @@ def main() -> None:
     tokenizer.save_pretrained(str(out_dir))
     print(f"Saved distilled bundle to {out_dir}")
 
-    # Benchmark CUDA-Graph decode speed + live generation samples!
-    print("\n=== Live Generation Samples & CUDA-Graph Decode Speed ===")
-    cg = QuatBookCUDAGraphDecoder(student, batch_size=1)
+    # Benchmark decode speed + live generation samples!
+    print("\n=== Live Generation Samples & Decode Speed ===")
+    use_cg = (student.cfg.full_attn_every == 0)
+    cg = QuatBookCUDAGraphDecoder(student, batch_size=1) if use_cg else None
     prompts = [
         "The theory of general relativity describes gravity as",
         "def binary_search(arr, target):\n",
@@ -517,12 +532,20 @@ def main() -> None:
         for pr in prompts:
             ids = tokenizer.encode(pr, return_tensors="pt").to(dev)
             pre = student(ids, return_state=True)
-            cg.load_states(pre["states"])
+            if use_cg and cg is not None:
+                cg.load_states(pre["states"])
+                st = None
+            else:
+                st = pre["states"]
             tok = pre["logits"][:, -1].argmax(dim=-1)
             gen = [int(tok.item())]
             t0 = time.perf_counter()
             for _ in range(47):
-                lg, cf = cg.step(tok)
+                if use_cg and cg is not None:
+                    lg, cf = cg.step(tok)
+                else:
+                    so = student.decode_step(tok, st)
+                    lg, st = so["logits"], so["states"]
                 tok = lg.argmax(dim=-1)
                 gen.append(int(tok.item()))
             torch.cuda.synchronize()

@@ -51,6 +51,8 @@ class FullQAttn(nn.Module):
         rope_base: float = 10000.0,
         out_init_scale: float = 1.0,
         beta: float = 2.0,
+        qlinear_mode: str = "auto",
+        use_local_rotation: bool = True,
     ) -> None:
         super().__init__()
         assert d_quat % n_heads == 0, "d_quat must be divisible by n_heads"
@@ -63,11 +65,12 @@ class FullQAttn(nn.Module):
         self.d_kv = self.n_kv_heads * self.head_dim
         self.eps0 = eps0
         self.beta = beta
+        self.use_local_rotation = use_local_rotation
 
-        self.w_bid = QLinear(d_quat, d_quat)
-        self.w_ask = QLinear(d_quat, self.d_kv)
-        self.w_val = QLinear(d_quat, self.d_kv)
-        self.w_out = QLinear(d_quat, d_quat, init_scale=out_init_scale)
+        self.w_bid = QLinear(d_quat, d_quat, mode=qlinear_mode)
+        self.w_ask = QLinear(d_quat, self.d_kv, mode=qlinear_mode)
+        self.w_val = QLinear(d_quat, self.d_kv, mode=qlinear_mode)
+        self.w_out = QLinear(d_quat, d_quat, init_scale=out_init_scale, mode=qlinear_mode)
 
         self.tau_proj = nn.Linear(4 * d_quat, n_heads)
         nn.init.normal_(self.tau_proj.weight, std=0.02)
@@ -114,19 +117,29 @@ class FullQAttn(nn.Module):
         tau = self.tau_proj(xflat).transpose(1, 2)  # (B, H, N)
         scale = 1.0 / math.sqrt(4.0 * dh)
 
-        # Pairwise causal score (QH-RoPE) & position-invariant semantic torque (un-rotated)
-        score_re = qinner(b_rot.unsqueeze(3), a_rot_rep.unsqueeze(2), dim=-2)[..., 0] * scale
-        torque_im = qinner(b.unsqueeze(3), a_rep.unsqueeze(2), dim=-2)[..., 1:] * scale
+        if not self.use_local_rotation:
+            # FlashAttention-2 / SDPA fast path: Re<b_rot, a_rot> / sqrt(4*dh) == dot(q_flat, k_flat) / sqrt(4*dh)
+            q_f = b_rot.reshape(bsz, h, n, 4 * dh)
+            k_f = a_rot_rep.reshape(bsz, h, n, 4 * dh)
+            v_f = v_rep.reshape(bsz, h, n, 4 * dh)
+            y_f = F.scaled_dot_product_attention(q_f, k_f, v_f, is_causal=True)
+            g_fill = torch.sigmoid(-tau)
+            mu = 1.0 - g_fill
+            y_h = (g_fill.unsqueeze(-1) * y_f).reshape(bsz, h, n, dh, 4)
+        else:
+            # Pairwise causal score (QH-RoPE) & position-invariant semantic torque (un-rotated)
+            score_re = qinner(b_rot.unsqueeze(3), a_rot_rep.unsqueeze(2), dim=-2)[..., 0] * scale
+            torque_im = qinner(b.unsqueeze(3), a_rep.unsqueeze(2), dim=-2)[..., 1:] * scale
 
-        causal = torch.tril(torch.ones(n, n, device=xbar.device, dtype=torch.bool))
-        e = self._spread_act(score_re - tau.unsqueeze(-1)) * causal.view(1, 1, n, n)
-        u = qexp_safe(torque_im)  # (B, H, N, N, 4)
+            causal = torch.tril(torch.ones(n, n, device=xbar.device, dtype=torch.bool))
+            e = self._spread_act(score_re - tau.unsqueeze(-1)) * causal.view(1, 1, n, n)
+            u = qexp_safe(torque_im)  # (B, H, N, N, 4)
 
-        sigma_tot = self.eps0 + e.sum(dim=-1)  # (B, H, N)
-        alpha = e / sigma_tot.unsqueeze(-1)
-        mu = self.eps0 / sigma_tot  # (B, H, N)
+            sigma_tot = self.eps0 + e.sum(dim=-1)  # (B, H, N)
+            alpha = e / sigma_tot.unsqueeze(-1)
+            mu = self.eps0 / sigma_tot  # (B, H, N)
 
-        y_h = (alpha.unsqueeze(-1).unsqueeze(-1) * qrot(u.unsqueeze(-2), v_rep.unsqueeze(2))).sum(dim=3)
+            y_h = (alpha.unsqueeze(-1).unsqueeze(-1) * qrot(u.unsqueeze(-2), v_rep.unsqueeze(2))).sum(dim=3)
         y = y_h.transpose(1, 2).reshape(bsz, n, d_quat, 4)
         out = self.w_out(y)
 
@@ -176,17 +189,26 @@ class FullQAttn(nn.Module):
         tau = self.tau_proj(xflat)  # (B, H)
         scale = 1.0 / math.sqrt(4.0 * dh)
 
-        score_re = qinner(b_rot.squeeze(2).unsqueeze(2), k_rot_rep, dim=-2)[..., 0] * scale
-        torque_im = qinner(b.squeeze(2).unsqueeze(2), k_raw_rep, dim=-2)[..., 1:] * scale
+        if not self.use_local_rotation:
+            q_f = b_rot.reshape(bsz, h, 1, 4 * dh)
+            k_f = k_rot_rep.reshape(bsz, h, k_rot_rep.shape[2], 4 * dh)
+            v_f = v_rep.reshape(bsz, h, v_rep.shape[2], 4 * dh)
+            y_f = F.scaled_dot_product_attention(q_f, k_f, v_f, is_causal=False).squeeze(2)
+            g_fill = torch.sigmoid(-tau)
+            mu_t = 1.0 - g_fill
+            y_h = (g_fill.unsqueeze(-1) * y_f).reshape(bsz, h, dh, 4)
+        else:
+            score_re = qinner(b_rot.squeeze(2).unsqueeze(2), k_rot_rep, dim=-2)[..., 0] * scale
+            torque_im = qinner(b.squeeze(2).unsqueeze(2), k_raw_rep, dim=-2)[..., 1:] * scale
 
-        e = self._spread_act(score_re - tau.unsqueeze(-1))  # (B, H, T+1)
-        u = qexp_safe(torque_im)  # (B, H, T+1, 4)
+            e = self._spread_act(score_re - tau.unsqueeze(-1))  # (B, H, T+1)
+            u = qexp_safe(torque_im)  # (B, H, T+1, 4)
 
-        sigma_tot = self.eps0 + e.sum(dim=-1)  # (B, H)
-        alpha = e / sigma_tot.unsqueeze(-1)
-        mu_t = self.eps0 / sigma_tot
+            sigma_tot = self.eps0 + e.sum(dim=-1)  # (B, H)
+            alpha = e / sigma_tot.unsqueeze(-1)
+            mu_t = self.eps0 / sigma_tot
 
-        y_h = (alpha.unsqueeze(-1).unsqueeze(-1) * qrot(u.unsqueeze(-2), v_rep)).sum(dim=2)
+            y_h = (alpha.unsqueeze(-1).unsqueeze(-1) * qrot(u.unsqueeze(-2), v_rep)).sum(dim=2)
         y = y_h.reshape(bsz, d_quat, 4)
         out_t = self.w_out(y)
 

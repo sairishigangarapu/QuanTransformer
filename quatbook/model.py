@@ -119,6 +119,8 @@ class QuatBookBlock(nn.Module):
                 rope_base=cfg.rope_base,
                 out_init_scale=depth_scale,
                 beta=cfg.beta,
+                qlinear_mode=cfg.qlinear_mode,
+                use_local_rotation=cfg.use_local_rotation,
             )
         else:
             self.attn = QLOBA(
